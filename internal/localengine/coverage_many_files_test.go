@@ -26,6 +26,13 @@ func TestManyUncoveredFilesAnsweredWithDirectorySummary(t *testing.T) {
 	})
 	e := newTestEngineWith(t, embedOptions(s.ts.URL, 8, 1, "policy-model"))
 	root := newFixtureWorkspace(t)
+	ctx := context.Background()
+	// 先让原有文件全部嵌入：失败的请求连续出现会让索引嵌入路径退避，若与原有
+	// 文件交错，原有文件也可能一个向量都没有，那是 semantic-index-empty，不是
+	// 这里要测的部分覆盖。
+	if _, err := e.Sync(ctx, syncRequest(root)); err != nil {
+		t.Fatalf("首次 Sync 应成功: %v", err)
+	}
 	const extra = 60
 	for i := 0; i < extra; i++ {
 		dir := filepath.Join(root, "gen", fmt.Sprintf("g%d", i%3))
@@ -37,7 +44,6 @@ func TestManyUncoveredFilesAnsweredWithDirectorySummary(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	ctx := context.Background()
 	if _, err := e.Sync(ctx, syncRequest(root)); err != nil {
 		t.Fatalf("覆盖不足的 Sync 应照常返回: %v", err)
 	}
