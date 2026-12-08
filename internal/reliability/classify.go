@@ -85,8 +85,9 @@ func isCertificateError(err error) bool {
 //     任一词时归为 ClassQuota，否则归为 ClassAuth。原因：账户余额耗尽
 //     时若归为 ClassAuth，错误文本会提示"检查 API key"，把用户引向
 //     错误方向。401 的文本提示检查配置的 key。403 同样归为 ClassAuth
-//     （不重试、按认证类退避），但文本写明 key 已被接受、请求被服务商
-//     拒绝，让用户去控制台查组织停用或欠费、模型权限与来源网络。原因：
+//     （不重试、按认证类退避），但文本写明这通常表示 key 已被识别、请求
+//     被服务商拒绝，让用户去控制台查组织停用或欠费、模型权限与来源网络。
+//     只说“通常”：有些网关对无效 key 也返回 403。原因：
 //     无效 key 返回 401；Voyage 对被停用的组织（例如账单未付）的每个
 //     请求都返回 403 {"detail":"Forbidden"}，若仍提示检查 key，用户会
 //     反复检查一个本身有效的 key。
@@ -117,8 +118,9 @@ func ClassifyHTTPResponse(resp *http.Response) *CallError {
 		}
 		message := "authentication failed (check the configured API key): " + body
 		if resp.StatusCode == http.StatusForbidden {
-			message = "request refused by the provider (403 Forbidden); the API key was accepted, so check the provider dashboard " +
-				"for a suspended organization or unpaid invoice, a model not enabled for this key, or a blocked source IP or region: " + body
+			message = "request refused by the provider (403 Forbidden); this usually means the API key was recognized but the account, " +
+				"model or network is not allowed: check the provider dashboard for a suspended organization or unpaid invoice, a model " +
+				"not enabled for this key, or a blocked source IP or region: " + body
 		}
 		return &CallError{
 			Class:      ClassAuth,
