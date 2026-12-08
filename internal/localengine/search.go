@@ -686,6 +686,10 @@ func (e *Engine) retrieve(ctx context.Context, req engine.SearchRequest) (retrie
 	var covGaps coverageGaps
 	if e.semanticEnabled() && (handle.manifest.RejectedCount > 0 || !handle.manifest.SemanticComplete()) {
 		covGaps = coverageListing(handle.manifest)
+		if low := lowCoverageGap(handle.manifest, covGaps); low != nil {
+			e.releaseHandle(handle)
+			return retrieval{}, e.policyError(e.withBuildProgress([]qualityGap{*low}, workspaceKey))
+		}
 	}
 
 	lexStart := time.Now()

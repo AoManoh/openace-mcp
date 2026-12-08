@@ -866,6 +866,11 @@ func (e *Engine) answerableRevision(ref engine.WorkspaceRef, reason string) bool
 	}
 	defer e.releaseHandle(handle)
 	gaps := append([]qualityGap{{reason: reason}}, e.manifestGaps(handle.manifest)...)
+	if e.semanticEnabled() && !handle.manifest.SemanticComplete() {
+		if low := lowCoverageGap(handle.manifest, coverageListing(handle.manifest)); low != nil {
+			gaps = append(gaps, *low)
+		}
+	}
 	return e.policyError(gaps) == nil
 }
 

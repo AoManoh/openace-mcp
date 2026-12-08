@@ -26,6 +26,11 @@ func TestManyUncoveredFilesAnsweredWithDirectorySummary(t *testing.T) {
 	})
 	e := newTestEngineWith(t, embedOptions(s.ts.URL, 8, 1, "policy-model"))
 	root := newFixtureWorkspace(t)
+	// 再放 100 个能正常嵌入的文件，让后面 60 个嵌入失败的文件加进来后覆盖率仍高于
+	// 50% 的下限（低于下限按语义路不可用报错，见 TestLowCoverageRejected）。
+	for i := 0; i < 100; i++ {
+		writeFixture(t, root, fmt.Sprintf("ok/o%03d.py", i), fmt.Sprintf("def covered_%03d():\n    return %d\n", i, i))
+	}
 	ctx := context.Background()
 	// 先让原有文件全部嵌入：失败的请求连续出现会让索引嵌入路径退避，若与原有
 	// 文件交错，原有文件也可能一个向量都没有，那是 semantic-index-empty，不是
@@ -57,5 +62,33 @@ func TestManyUncoveredFilesAnsweredWithDirectorySummary(t *testing.T) {
 	unlisted := got.UncoveredFilesTotal - uncoveredFilesLimit
 	if !strings.Contains(got.Text, fmt.Sprintf("%d more not listed, in: gen/", unlisted)) {
 		t.Fatalf("正文应写明没列出的数量与所在目录: %q", got.Text[:min(len(got.Text), 1200)])
+	}
+}
+
+// TestLowCoverageRejected：覆盖率低于 50% 时按语义路不可用报错（semantic-coverage-low），
+// 错误写明覆盖率与缺向量的文件，不返回几乎全来自词法的结果。
+func TestLowCoverageRejected(t *testing.T) {
+	s := newEmbedServer(t, 8)
+	s.setFailWhen(func(texts []string) bool {
+		for _, text := range texts {
+			if strings.Contains(text, "uncovered_marker") {
+				return true
+			}
+		}
+		return false
+	})
+	e := newTestEngineWith(t, embedOptions(s.ts.URL, 8, 1, "policy-model"))
+	root := newFixtureWorkspace(t)
+	ctx := context.Background()
+	if _, err := e.Sync(ctx, syncRequest(root)); err != nil {
+		t.Fatalf("首次 Sync 应成功: %v", err)
+	}
+	for i := 0; i < 60; i++ {
+		writeFixture(t, root, fmt.Sprintf("gen/m%03d.py", i), fmt.Sprintf("def uncovered_marker_%03d():\n    return %d\n", i, i))
+	}
+	_, _ = e.Sync(ctx, syncRequest(root))
+	_, err := e.Search(ctx, searchRequest(root, policyQuery))
+	if err == nil || !strings.Contains(err.Error(), "semantic-coverage-low") || !strings.Contains(err.Error(), "below 50%") {
+		t.Fatalf("覆盖率低于 50%% 时应报 semantic-coverage-low: %v", err)
 	}
 }

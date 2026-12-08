@@ -39,10 +39,37 @@ const uncoveredFilesLimit = 50
 // 目录只给个数。
 const unlistedDirsLimit = 10
 
+// coverageLowReason 表示语义覆盖率低于 minAnswerCoveragePercent：向量不到一半时
+// 结果主要来自词法匹配（同一评测集纯词法召回 0.18，融合加精排 0.80），按语义路
+// 不可用处理；覆盖率不低于下限时照常作答并列出缺口（semantic-coverage-partial）。
+const coverageLowReason = "semantic-coverage-low"
+
+// minAnswerCoveragePercent 是照常作答所需的最低语义覆盖率（用户 2026-12-08 定为 50%）。
+const minAnswerCoveragePercent = 50
+
+// lowCoverageGap 在覆盖率低于下限时返回 semantic-coverage-low 缺口，说明里写明
+// 覆盖率、缺向量的文件数与所在目录；否则返回 nil。
+func lowCoverageGap(m *index.Manifest, g coverageGaps) *qualityGap {
+	embeddable := m.EmbeddableChunks()
+	if embeddable <= 0 || m.VectorCount*100 >= embeddable*minAnswerCoveragePercent {
+		return nil
+	}
+	where := strings.Join(g.uncovered[:min(len(g.uncovered), 10)], ", ")
+	if len(g.unlistedDirs) > 0 {
+		dirs := make([]string, 0, len(g.unlistedDirs))
+		for _, d := range g.unlistedDirs {
+			dirs = append(dirs, fmt.Sprintf("%s (%d)", d.dir, d.files))
+		}
+		where += "; more in: " + strings.Join(dirs, ", ")
+	}
+	return &qualityGap{reason: coverageLowReason, detail: fmt.Errorf("semantic_coverage=%s is below %d%% (%d of %d embeddable chunks have vectors), so results would come mostly from lexical matching; %d files have chunks without vectors: %s", coveragePercent(m), minAnswerCoveragePercent, m.VectorCount, embeddable, g.uncoveredTotal, where)}
+}
+
 // gapSwitch 返回一条原因归哪一类：
 //   - semantic-unavailable：语义路跑不了，包括向量文件不可用
 //     （vector-data-unavailable）、查询嵌入失败（query-embedding-failed(类别)）、
-//     revision 没有任何向量（semantic-index-empty）与维度探测尚未成功
+//     revision 没有任何向量（semantic-index-empty）、覆盖率低于 50%
+//     （semantic-coverage-low）与维度探测尚未成功
 //     （embedding-dimension-unresolved）。配置了 embedding 时这类原因总是拒绝，
 //     见 policyError。
 //   - rerank（OPENACE_RERANK_DEGRADE）：精排调用失败、无效响应或 token 预算
@@ -57,7 +84,7 @@ const unlistedDirsLimit = 10
 //     （semantic-migration-blocked）。
 func gapSwitch(reason string) string {
 	switch {
-	case reason == "vector-data-unavailable", reason == semanticIndexEmptyReason, reason == dimensionUnresolvedReason, strings.HasPrefix(reason, "query-embedding-failed"):
+	case reason == "vector-data-unavailable", reason == semanticIndexEmptyReason, reason == coverageLowReason, reason == dimensionUnresolvedReason, strings.HasPrefix(reason, "query-embedding-failed"):
 		return gapSemanticUnavailable
 	case strings.HasPrefix(reason, "rerank-skipped"), reason == "rerank-partial-response":
 		return gapRerank
@@ -156,7 +183,7 @@ func (e *Engine) manifestGaps(m *index.Manifest) []qualityGap {
 // “已嵌入 0、待嵌入 0”会让人误以为没有内容等待嵌入。
 func (e *Engine) withBuildProgress(gaps []qualityGap, workspaceKey string) []qualityGap {
 	for i, gap := range gaps {
-		if gap.reason != semanticIndexEmptyReason {
+		if gap.reason != semanticIndexEmptyReason && gap.reason != coverageLowReason {
 			continue
 		}
 		e.mu.Lock()
