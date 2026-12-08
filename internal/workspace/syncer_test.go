@@ -310,3 +310,33 @@ func writeWorkspaceTestFile(t *testing.T, root string, rel string, content strin
 		t.Fatal(err)
 	}
 }
+
+// TestScanExcludesGitMarkerFiles：git worktree 与 submodule 根目录下的 .git 是只有一行
+// gitdir 路径的文件，与 .git 目录一样不进索引，.openaceignore 的 !.git 也放不回来；
+// 名字相近的普通文件照常收录。
+func TestScanExcludesGitMarkerFiles(t *testing.T) {
+	root := t.TempDir()
+	files := map[string]string{
+		".openaceignore":   "!.git\n",
+		".git":             "gitdir: /repo/.git/worktrees/wt1\n",
+		"sub/.git":         "gitdir: ../.git/modules/sub\n",
+		"keep.go":          "package keep\n",
+		"docs/.gitkeep.md": "notes\n",
+	}
+	for rel, content := range files {
+		path := filepath.Join(root, filepath.FromSlash(rel))
+		if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(path, []byte(content), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	scanned, err := scanWithCache(context.Background(), root, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got, want := scannedRelPaths(scanned), ".openaceignore,docs/.gitkeep.md,keep.go"; got != want {
+		t.Fatalf(".git 标记文件必须排除：got %s; want %s", got, want)
+	}
+}

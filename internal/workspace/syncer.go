@@ -311,6 +311,11 @@ func shouldAlwaysSkipFile(rel string, name string) bool {
 	if strings.HasPrefix(name, ".env") {
 		return true
 	}
+	// git worktree 与 submodule 的根目录下 .git 是文件，只有一行指向仓库元数据的
+	// gitdir 路径，与 .git 目录一样不进索引：内容对检索没有用，却会出现在结果里。
+	if name == ".git" {
+		return true
+	}
 	switch name {
 	case ".npmrc", ".pypirc", ".netrc", ".git-credentials", ".dockercfg", "session.json", "credentials", "credentials.json", "service-account.json", "token", "tokens.json", "secret.json", "secrets.json", "id_rsa", "id_dsa", "id_ecdsa", "id_ed25519":
 		return true
