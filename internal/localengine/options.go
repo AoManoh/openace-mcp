@@ -46,6 +46,9 @@ const (
 	// 距今超过它就由 daemon 自动删除（默认 24h；off 或 0 关闭自动删除，
 	// `openace-mcp daemon gc` 仍可手动回收）。不进配置指纹：它不影响检索结果。
 	EnvOrphanIndexTTL = "OPENACE_ORPHAN_INDEX_TTL"
+	// EnvWorktreeSeed 控制 git worktree 首次构建是否从主仓库的索引起步（默认开启，
+	// off 关闭，回到全量构建）。不进配置指纹：起步与全量构建的检索结果相同。
+	EnvWorktreeSeed = "OPENACE_WORKTREE_SEED"
 	// EnvQualityStrict 是质量严格档：on 时语义链路的任一缺口（覆盖率不足
 	// 100%、查询嵌入失败、配置了 rerank 但未生效、任何降级原因）都报错，
 	// 不降级放行；默认 off。要求已配置 embedding provider，否则引擎构造
@@ -94,6 +97,8 @@ type Options struct {
 	FreshnessWindow time.Duration
 	// OrphanIndexTTL 是孤儿索引子树的宽限期，0 表示不自动删除。
 	OrphanIndexTTL time.Duration
+	// WorktreeSeed 为真时 git worktree 首次构建从主仓库的索引起步。
+	WorktreeSeed bool
 	// QualityStrict 开启质量严格档，要求 Embedding.Enabled，否则 New 报错。
 	QualityStrict bool
 	// QueryBuildWait 是查询等待在建索引的上界，0 表示一直等到构建完成。
@@ -145,6 +150,14 @@ func OptionsFromEnv() (Options, error) {
 	if err != nil {
 		return Options{}, err
 	}
+	worktreeSeed := true
+	switch strings.ToLower(strings.TrimSpace(os.Getenv(EnvWorktreeSeed))) {
+	case "", "on":
+	case "off":
+		worktreeSeed = false
+	default:
+		return Options{}, fmt.Errorf("invalid %s %q: expected on or off", EnvWorktreeSeed, os.Getenv(EnvWorktreeSeed))
+	}
 	strict, err := parseQualityStrict()
 	if err != nil {
 		return Options{}, err
@@ -183,6 +196,7 @@ func OptionsFromEnv() (Options, error) {
 		RerankDegrade:   rerankDegrade,
 		FreshnessWindow: freshness,
 		OrphanIndexTTL:  orphanTTL,
+		WorktreeSeed:    worktreeSeed,
 		QualityStrict:   strict,
 		QueryBuildWait:  buildWait,
 		HeavyBuildSlots: heavySlots,

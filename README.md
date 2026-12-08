@@ -278,6 +278,7 @@ embedding 地址、模型、维度和内置嵌入模板都没变时,新子树只
 | `OPENACE_FULL_RESULTS` | `detail=full` 时带正文返回的候选块数(按排名取前 N 个,其余只给标题行),默认 `20`;`0`=全部只给标题行。这是使用者侧配置,不是 AI 的调用参数;改动后重启 MCP 会话生效,不需要重启 daemon |
 | `OPENACE_FRESHNESS_WINDOW` | 查询前复用最近一次扫描结果的时长(如 `30s`),期间不重扫工作区;留空(默认)每次查询都扫描;不接受 `0` |
 | `OPENACE_ORPHAN_INDEX_TTL` | 源目录已不存在的索引子树(例如删掉的 worktree)在最后一次写入后保留多久,过期由 daemon 自动删除(默认 `24h`;`off` 关闭自动删除)。源目录的上一级也不存在(例如未挂载的盘)、读不到源目录或子树正被其他进程占用时不删;共享向量库不删。`openace-mcp daemon gc --dry-run` 直接读缓存列出各子树的源目录、大小与判定,不删除;`openace-mcp daemon gc` 由 daemon 立即按同样规则回收 |
+| `OPENACE_WORKTREE_SEED` | git worktree 首次建索引时是否从主仓库已建好的索引起步(默认开启,`off` 关闭)。开启时把主仓库索引里不会再修改的分段文件硬链接过来(跨文件系统时复制),只为与主仓库内容不同的文件做增量,与主仓库相同的内容不再切分、不再送审嵌入;主仓库没有索引或配置不同时照旧全量构建 |
 | `OPENACE_VECTOR_MEMORY_BUDGET` | 已移除。向量数据默认以 mmap 驻留，内存紧张时由内核回收文件页，检索只会变慢、结果不变。设置为非空且非 `0` 的值时启动报错，删除该行即可 |
 | `OPENACE_MAX_FILE_BYTES` / `OPENACE_MAX_TEXT_FILE_BYTES` | 只收录通过二进制与 UTF-8 检查的文本文件,大小上限取两项的较大值;默认分别为 1 MiB、4 MiB,因此默认上限为 4 MiB。要降到 1 MiB 以下须同时调小两项,值为正整数字节数;非法值使用各自默认值。超过上限整篇不索引 |
 | `OPENACE_CACHE_DIR` | 索引缓存根目录;默认用户缓存目录下的 `openace-mcp` |

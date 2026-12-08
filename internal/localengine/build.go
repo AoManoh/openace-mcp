@@ -271,6 +271,12 @@ func (e *Engine) runBuild(ctx context.Context, root pathutil.WorkspaceRoot, work
 	if resolveErr != nil && !isNoRevision(resolveErr) {
 		return engine.Result{}, nil, resolveErr
 	}
+	// git worktree 的首次构建先从主仓库已发布的 revision 起步，之后按增量构建只
+	// 处理与主仓库不同的文件（worktree_seed.go）；不适用或失败时 previous 仍为
+	// nil，照旧全量构建。
+	if previous == nil {
+		previous = e.seedFromMainWorktree(root, store)
+	}
 	contentChanged := previous == nil || assetsChanged(assets, previous)
 	// 相对可服务 revision 的改动文件：记进状态，用旧 revision 降级作答时写进 [INDEX]
 	// 行；removedPaths 同时用于下面的垃圾比预估。内容没变时清单为空，不再逐个比对。

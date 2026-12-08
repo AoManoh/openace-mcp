@@ -182,6 +182,8 @@ type Engine struct {
 	// 停止后台回收。
 	orphanTTL time.Duration
 	gcStop    chan struct{}
+	// worktreeSeed 为真时 git worktree 首次构建从主仓库的索引起步。
+	worktreeSeed bool
 }
 
 // 编译期断言：Engine 实现全部引擎契约接口。
@@ -225,6 +227,7 @@ func New(opts Options) (*Engine, error) {
 		locks:           make(map[string]*index.ProcessLock),
 		logf:            opts.Logf,
 		orphanTTL:       opts.OrphanIndexTTL,
+		worktreeSeed:    opts.WorktreeSeed,
 		gcStop:          make(chan struct{}),
 	}
 	if e.logf == nil {
