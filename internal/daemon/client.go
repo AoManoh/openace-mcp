@@ -314,6 +314,14 @@ func (c *Client) SetRecoverHook(fn func(context.Context) error) {
 	c.recover = fn
 }
 
+// IndexGC 调用 daemon 的 /v1/index/gc：列出索引子树并回收孤儿子树，dryRun 为
+// 真时只列出。
+func (c *Client) IndexGC(ctx context.Context, dryRun bool) (engine.IndexGCReport, error) {
+	var report engine.IndexGCReport
+	err := c.post(ctx, "/v1/index/gc", map[string]bool{"dry_run": dryRun}, &report)
+	return report, err
+}
+
 func (c *Client) post(ctx context.Context, path string, reqBody any, out any) error {
 	payload, err := json.Marshal(reqBody)
 	if err != nil {

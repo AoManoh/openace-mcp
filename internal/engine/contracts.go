@@ -160,6 +160,12 @@ type UsageReporter interface {
 	ProviderUsage() ProviderUsage
 }
 
+// IndexGCRunner 是可选能力：实现方列出并回收源目录已不存在的索引子树
+// （POST /v1/index/gc）。dryRun 为真时只列出、不删除。
+type IndexGCRunner interface {
+	GCIndexSubtrees(ctx context.Context, dryRun bool) (IndexGCReport, error)
+}
+
 // ProviderHealthReporter 是可选能力：实现方报告各条模型服务调用路径的熔断器
 // 状态与最近一次失败（daemon_status 的 provider_health）。
 type ProviderHealthReporter interface {

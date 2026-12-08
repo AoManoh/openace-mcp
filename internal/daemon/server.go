@@ -213,6 +213,7 @@ func (s *Server) routes() http.Handler {
 	mux.HandleFunc("/v1/workspace/status", s.workspaceStatus)
 	mux.HandleFunc("/v1/tasks", s.tasksCollection)
 	mux.HandleFunc("/v1/tasks/", s.taskItem)
+	mux.HandleFunc("/v1/index/gc", s.indexGC)
 	if s.authToken == "" {
 		return s.withRequestLog(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			r, cancel := withCallerDeadline(r)
@@ -282,6 +283,33 @@ func (s *Server) daemonStatus(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	writeJSON(w, http.StatusOK, s.statusSnapshot(r.Context()))
+}
+
+// indexGC 列出并回收源目录已不存在的索引子树（POST，body {"dry_run": bool}）。
+// 服务不支持时返回 501。
+func (s *Server) indexGC(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		writeError(w, http.StatusMethodNotAllowed, "method not allowed")
+		return
+	}
+	var req struct {
+		DryRun bool `json:"dry_run"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		writeError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	runner, ok := s.service.(engine.IndexGCRunner)
+	if !ok {
+		writeError(w, http.StatusNotImplemented, "index gc is not supported by this engine")
+		return
+	}
+	report, err := runner.GCIndexSubtrees(r.Context(), req.DryRun)
+	if err != nil {
+		writeUpstreamError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, report)
 }
 
 func (s *Server) setListenAddr(addr string) {

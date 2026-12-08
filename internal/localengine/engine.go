@@ -178,6 +178,10 @@ type Engine struct {
 	shared   *index.SharedVectors
 	// logf 写进程日志，来自 Options.Logf，未设置时丢弃。
 	logf func(format string, args ...any)
+	// orphanTTL 是孤儿索引子树的宽限期（0 不自动删除）；gcStop 在 Close 时关闭，
+	// 停止后台回收。
+	orphanTTL time.Duration
+	gcStop    chan struct{}
 }
 
 // 编译期断言：Engine 实现全部引擎契约接口。
@@ -220,6 +224,8 @@ func New(opts Options) (*Engine, error) {
 		refreshFailures: make(map[string]string),
 		locks:           make(map[string]*index.ProcessLock),
 		logf:            opts.Logf,
+		orphanTTL:       opts.OrphanIndexTTL,
+		gcStop:          make(chan struct{}),
 	}
 	if e.logf == nil {
 		e.logf = func(string, ...any) {}
@@ -295,6 +301,7 @@ func New(opts Options) (*Engine, error) {
 	}
 	e.fingerprint = engineFingerprint(opts)
 	e.fingerprintComponents = engineFingerprintComponents(opts)
+	e.startOrphanGC()
 	return e, nil
 }
 
@@ -1092,6 +1099,9 @@ func (e *Engine) WorkspaceChanged(ctx context.Context, ref engine.WorkspaceRef) 
 // 释放跨进程写锁。
 func (e *Engine) Close(ctx context.Context) error {
 	e.mu.Lock()
+	if !e.closed {
+		close(e.gcStop)
+	}
 	e.closed = true
 	var inflight []*buildCall
 	for _, call := range e.inflight {

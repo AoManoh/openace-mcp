@@ -52,6 +52,11 @@ func (e *Engine) statSnapshotMeta(canonical string) workspace.StatSnapshotMeta {
 // revision 时快照无从核对，按不存在处理（首建本来就要读全部文件）。
 func (e *Engine) loadStatCache(workspaceKey string, root pathutil.WorkspaceRoot) (*workspace.StatCache, *statSnapshotState) {
 	state := &statSnapshotState{canonical: root.CanonicalPath, status: "absent"}
+	// 每次同步开始时记下子树对应的源目录（已记录且一致时不写），孤儿子树回收
+	// 据此判断源目录是否还在；Windows 上没有 stat 快照，只能靠这个文件。
+	if store, err := e.storeFor(workspaceKey); err == nil {
+		e.recordWorkspaceSource(store, root.CanonicalPath)
+	}
 	if !statSnapshotSupported {
 		state.status = "unsupported"
 		return workspace.NewStatCache(), state

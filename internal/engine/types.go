@@ -490,6 +490,34 @@ func (u UsageCounts) IsZero() bool {
 	return u == UsageCounts{}
 }
 
+// IndexGCReport 是索引子树回收（POST /v1/index/gc 与 openace-mcp daemon gc）的
+// 结果：缓存里每个工作区索引子树的源目录、大小与判定。DryRun 为真时只列出、
+// 不删除。TTL 是配置的宽限期（OPENACE_ORPHAN_INDEX_TTL），off 表示不自动删除，
+// 此时手动回收按默认宽限期 24 小时判定。
+type IndexGCReport struct {
+	DryRun       bool           `json:"dry_run"`
+	TTL          string         `json:"ttl"`
+	Subtrees     []IndexSubtree `json:"subtrees"`
+	DeletedBytes int64          `json:"deleted_bytes,omitempty"`
+}
+
+// IndexSubtree 是一个工作区索引子树的回收判定。Bytes 是子树内文件大小之和；
+// ReclaimableBytes 只计链接数为 1 的文件（硬链接到别处的文件删除后不释放空间）。
+// Status 取值：active（本 daemon 正在服务）、present（源目录存在）、
+// orphan-pending（源目录不在，未过宽限期）、orphan（可回收，dry-run 时只列出）、
+// deleted（已删除）、unknown-source（读不到源目录，不回收）、parent-missing
+// （源目录的上一级也不在，可能是未挂载的盘，不回收）、locked（有存活进程持有
+// 写锁，跳过）、delete-failed（删除出错，见 Detail）。
+type IndexSubtree struct {
+	Key              string    `json:"key"`
+	Source           string    `json:"source,omitempty"`
+	Bytes            int64     `json:"bytes"`
+	ReclaimableBytes int64     `json:"reclaimable_bytes"`
+	LastModified     time.Time `json:"last_modified"`
+	Status           string    `json:"status"`
+	Detail           string    `json:"detail,omitempty"`
+}
+
 // ProviderHealth 是 daemon_status 的 provider_health：各条模型服务调用路径的
 // 熔断器状态与最近一次失败，全部工作区共用。provider 持续拒绝请求（例如账户
 // 被停用）时，只看 daemon_status 就能发现，不必等检索报错。没有配置的路径为空。

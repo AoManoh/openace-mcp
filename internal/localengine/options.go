@@ -42,6 +42,10 @@ const (
 	// 可检索。留空时每次查询都扫描，显式 0 无效；后台同步与显式 sync
 	// 不受窗口约束。
 	EnvFreshnessWindow = "OPENACE_FRESHNESS_WINDOW"
+	// EnvOrphanIndexTTL 是源目录已不存在的索引子树的宽限期：子树最后一次写入
+	// 距今超过它就由 daemon 自动删除（默认 24h；off 或 0 关闭自动删除，
+	// `openace-mcp daemon gc` 仍可手动回收）。不进配置指纹：它不影响检索结果。
+	EnvOrphanIndexTTL = "OPENACE_ORPHAN_INDEX_TTL"
 	// EnvQualityStrict 是质量严格档：on 时语义链路的任一缺口（覆盖率不足
 	// 100%、查询嵌入失败、配置了 rerank 但未生效、任何降级原因）都报错，
 	// 不降级放行；默认 off。要求已配置 embedding provider，否则引擎构造
@@ -88,6 +92,8 @@ type Options struct {
 	FusionParams *fusion.Params
 	// FreshnessWindow 是查询期的新鲜度窗口，0 表示每次查询都内联扫描。
 	FreshnessWindow time.Duration
+	// OrphanIndexTTL 是孤儿索引子树的宽限期，0 表示不自动删除。
+	OrphanIndexTTL time.Duration
 	// QualityStrict 开启质量严格档，要求 Embedding.Enabled，否则 New 报错。
 	QualityStrict bool
 	// QueryBuildWait 是查询等待在建索引的上界，0 表示一直等到构建完成。
@@ -135,6 +141,10 @@ func OptionsFromEnv() (Options, error) {
 	if err != nil {
 		return Options{}, err
 	}
+	orphanTTL, err := parseOrphanIndexTTL()
+	if err != nil {
+		return Options{}, err
+	}
 	strict, err := parseQualityStrict()
 	if err != nil {
 		return Options{}, err
@@ -172,6 +182,7 @@ func OptionsFromEnv() (Options, error) {
 		Rerank:          rerankCfg,
 		RerankDegrade:   rerankDegrade,
 		FreshnessWindow: freshness,
+		OrphanIndexTTL:  orphanTTL,
 		QualityStrict:   strict,
 		QueryBuildWait:  buildWait,
 		HeavyBuildSlots: heavySlots,
@@ -334,3 +345,20 @@ func displayEndpoint(raw string) string {
 	}
 	return parsed.Scheme + "://" + parsed.Host + parsed.Path
 }
+
+// parseOrphanIndexTTL 读取 OPENACE_ORPHAN_INDEX_TTL：未设置时为默认 24 小时，
+// off 或 0 关闭自动删除，其余按 Go 时长解析且必须为正。
+func parseOrphanIndexTTL() (time.Duration, error) {
+	raw := strings.TrimSpace(os.Getenv(EnvOrphanIndexTTL))
+	switch strings.ToLower(raw) {
+	case "":
+		return defaultOrphanIndexTTL, nil
+	case "off", "0":
+		return 0, nil
+	}
+	return reliability.DurationEnv(EnvOrphanIndexTTL, defaultOrphanIndexTTL)
+}
+
+// OrphanIndexTTLFromEnv 返回 OPENACE_ORPHAN_INDEX_TTL 的解析结果，供不经 daemon
+// 的 `openace-mcp daemon gc --dry-run` 使用，规则与 daemon 相同。
+func OrphanIndexTTLFromEnv() (time.Duration, error) { return parseOrphanIndexTTL() }

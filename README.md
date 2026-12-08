@@ -277,6 +277,7 @@ embedding 地址、模型、维度和内置嵌入模板都没变时,新子树只
 | `OPENACE_RENDER_LINE_NUMBERS` | `1` = 检索结果围栏内逐行携带真实文件行号(`cat -n` 形状,Read-parity 试验面);默认关闭 |
 | `OPENACE_FULL_RESULTS` | `detail=full` 时带正文返回的候选块数(按排名取前 N 个,其余只给标题行),默认 `20`;`0`=全部只给标题行。这是使用者侧配置,不是 AI 的调用参数;改动后重启 MCP 会话生效,不需要重启 daemon |
 | `OPENACE_FRESHNESS_WINDOW` | 查询前复用最近一次扫描结果的时长(如 `30s`),期间不重扫工作区;留空(默认)每次查询都扫描;不接受 `0` |
+| `OPENACE_ORPHAN_INDEX_TTL` | 源目录已不存在的索引子树(例如删掉的 worktree)在最后一次写入后保留多久,过期由 daemon 自动删除(默认 `24h`;`off` 关闭自动删除)。源目录的上一级也不存在(例如未挂载的盘)、读不到源目录或子树正被其他进程占用时不删;共享向量库不删。`openace-mcp daemon gc --dry-run` 直接读缓存列出各子树的源目录、大小与判定,不删除;`openace-mcp daemon gc` 由 daemon 立即按同样规则回收 |
 | `OPENACE_VECTOR_MEMORY_BUDGET` | 已移除。向量数据默认以 mmap 驻留，内存紧张时由内核回收文件页，检索只会变慢、结果不变。设置为非空且非 `0` 的值时启动报错，删除该行即可 |
 | `OPENACE_MAX_FILE_BYTES` / `OPENACE_MAX_TEXT_FILE_BYTES` | 只收录通过二进制与 UTF-8 检查的文本文件,大小上限取两项的较大值;默认分别为 1 MiB、4 MiB,因此默认上限为 4 MiB。要降到 1 MiB 以下须同时调小两项,值为正整数字节数;非法值使用各自默认值。超过上限整篇不索引 |
 | `OPENACE_CACHE_DIR` | 索引缓存根目录;默认用户缓存目录下的 `openace-mcp` |
@@ -307,7 +308,7 @@ wrapper 与 daemon 的一致性分两层,行为刻意不同:
 
 - **结果完整性优先**——审计、事实核查这类"宁可报错,不要部分结果"的任务。配置了 embedding 后,语义路跑不了本来就报错;再设 `OPENACE_QUALITY_STRICT=on`,语义覆盖不足、已发现的索引陈旧、精排没有生效也直接报错。只想让精排失败报错时设 `OPENACE_RERANK_DEGRADE=deny`。模型服务永久拒绝的片段不计入覆盖率分母,在 `provider_rejected_files` 中单独列出;因此 100% 覆盖率和 strict 检索成功都不代表这些片段已取得向量。
 - **大仓高频查询**——每次查询前有一轮内联重扫,成本随文件数线性涨,接近十万文件的仓库实测 1.5 秒起步。设 `OPENACE_FRESHNESS_WINDOW=30s`,窗口内的查询跳过重扫,同档实测 p50 降到 0.4 秒。窗口从最近一次成功构建的开始时刻起算:构建超过窗口时,下一次查询会重新扫描;构建较短时,扫描之后发生的改动仍可能要等窗口到期后再次扫描和构建才可见。扫描与嵌入也需要时间,不能保证落盘后 30 秒内能检索到。窗口内尚未扫描到的改动也不会显示陈旧标记;需要立即核对改动时先显式同步工作区。
-- **多个 worktree 并行**——每个 worktree 是独立的工作区,第一次检索前要完整建一遍索引,建好之前检索返回错误。新建 worktree 后先调一次 `start_sync_workspace`,让首次构建在 agent 开始检索之前就跑起来。与已建索引的目录内容相同的片段直接复用已有向量,不重复付费,从主干最新代码拉出的 worktree 复用得最多。worktree 删除后,它的索引子树仍留在缓存目录里,实测每份几百 MB 到 2 GB:在 `daemon_status` 给出的 `cache_dir` 下的 `default/engines/local-hybrid/` 里按目录名找到它(子树中的 `stat-snapshot.json` 记录了源目录),确认不再使用后删除。
+- **多个 worktree 并行**——每个 worktree 是独立的工作区,第一次检索前要完整建一遍索引,建好之前检索返回错误。新建 worktree 后先调一次 `start_sync_workspace`,让首次构建在 agent 开始检索之前就跑起来。与已建索引的目录内容相同的片段直接复用已有向量,不重复付费,从主干最新代码拉出的 worktree 复用得最多。worktree 删除后,它的索引子树仍留在缓存目录里,实测每份几百 MB 到 2 GB:在 `daemon_status` 给出的 `cache_dir` 下的 `default/engines/local-hybrid/` 里按目录名找到它(子树中的 `stat-snapshot.json` 记录了源目录),确认不再使用后删除;daemon 也会在源目录消失超过 `OPENACE_ORPHAN_INDEX_TTL`(默认 24 小时)后自动删除,`openace-mcp daemon gc --dry-run` 可先看会删哪些。
 - **候选被噪声淹没**——运行日志、构建产物、实验残留这类目录一多,宽泛查询的候选位就被它们挤掉。用 `.openaceignore` 逐目录排掉,偶尔要查再用 `!pattern` 精确放行。这些规则决定索引面,比事后在查询里过滤省得多。
 
 ## 排障提示

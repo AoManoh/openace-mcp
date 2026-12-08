@@ -200,3 +200,11 @@ func ResumeDaemon() (string, bool, error) {
 	}
 	return path, true, nil
 }
+
+// ManagedDaemonClient 返回连向 managed 地址上 daemon 的客户端与该地址，不拉起
+// daemon、不比对配置指纹；供 `openace-mcp daemon gc` 这类运维命令直接调用
+// daemon 接口。
+func ManagedDaemonClient() (*daemon.Client, string) {
+	addr := managedDaemonAddr(daemonAddrFromEnv())
+	return daemon.NewClient(addr), listenAddr(addr)
+}
