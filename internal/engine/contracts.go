@@ -159,3 +159,9 @@ type Lifecycle interface {
 type UsageReporter interface {
 	ProviderUsage() ProviderUsage
 }
+
+// ProviderHealthReporter 是可选能力：实现方报告各条模型服务调用路径的熔断器
+// 状态与最近一次失败（daemon_status 的 provider_health）。
+type ProviderHealthReporter interface {
+	ProviderHealth() ProviderHealth
+}

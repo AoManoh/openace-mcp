@@ -410,6 +410,22 @@ func (d *deferredEngine) EngineProfileComponents() map[string]string {
 	return engineFingerprintComponents(d.opts)
 }
 
+// ProviderHealth 实现 engine.ProviderHealthReporter。维度尚未探测成功时只有
+// 索引嵌入路径：状态取探测熔断器，最近错误取最近一次探测失败。
+func (d *deferredEngine) ProviderHealth() engine.ProviderHealth {
+	if e := d.ready.Load(); e != nil {
+		return e.ProviderHealth()
+	}
+	d.mu.Lock()
+	cause := d.lastErr
+	d.mu.Unlock()
+	h := pathHealth(d.circuit.Snapshot(), d.opts.Embedding.APIKey)
+	if h.LastError == "" && cause != nil {
+		h.LastError = cause.Error()
+	}
+	return engine.ProviderHealth{Embedding: h}
+}
+
 // ProviderUsage 实现 engine.UsageReporter。维度尚未探测成功时还没有发出过
 // 嵌入或精排请求（探测请求由临时客户端发出、不计入），返回零用量。
 func (d *deferredEngine) ProviderUsage() engine.ProviderUsage {

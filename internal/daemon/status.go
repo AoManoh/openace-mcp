@@ -19,6 +19,9 @@ type Status struct {
 	// 报告的用量合计（全部工作区）。各工作区的分项在 workspace_status 的
 	// semantic.usage。
 	ProviderUsage *engine.ProviderUsage `json:"provider_usage,omitempty"`
+	// ProviderHealth 是各条模型服务调用路径的熔断器状态、最近一次失败与 key
+	// 末四位（不含 key 本身），全部工作区共用。
+	ProviderHealth *engine.ProviderHealth `json:"provider_health,omitempty"`
 	// LaunchedBy 是拉起本 daemon 的 wrapper 进程（见 EnvLaunchedBy）；手动
 	// 启动时为空。
 	LaunchedBy *LaunchInfo `json:"launched_by,omitempty"`
@@ -65,6 +68,10 @@ func (s *Server) statusSnapshot(ctx context.Context) Status {
 	if reporter, ok := s.service.(engine.UsageReporter); ok {
 		usage := reporter.ProviderUsage()
 		status.ProviderUsage = &usage
+	}
+	if reporter, ok := s.service.(engine.ProviderHealthReporter); ok {
+		health := reporter.ProviderHealth()
+		status.ProviderHealth = &health
 	}
 	if reporter, ok := s.service.(engine.ProfileComponentReporter); ok {
 		status.EngineProfileComponents = reporter.EngineProfileComponents()

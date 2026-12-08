@@ -490,6 +490,33 @@ func (u UsageCounts) IsZero() bool {
 	return u == UsageCounts{}
 }
 
+// ProviderHealth 是 daemon_status 的 provider_health：各条模型服务调用路径的
+// 熔断器状态与最近一次失败，全部工作区共用。provider 持续拒绝请求（例如账户
+// 被停用）时，只看 daemon_status 就能发现，不必等检索报错。没有配置的路径为空。
+type ProviderHealth struct {
+	// Embedding 是索引嵌入（构建与补嵌）路径。
+	Embedding *ProviderPathHealth `json:"embedding,omitempty"`
+	// Query 是查询嵌入路径，与索引嵌入各自退避。
+	Query *ProviderPathHealth `json:"query,omitempty"`
+	// Rerank 是精排路径。
+	Rerank *ProviderPathHealth `json:"rerank,omitempty"`
+}
+
+// ProviderPathHealth 是一条调用路径的健康状态。State 为 healthy、backoff 或
+// candidate（退避结束、等待下一次请求验证）；LastError 与 LastFailureAt 在恢复
+// 后仍保留最近一次失败，配合 LastSuccessAt 判断是否已恢复。KeySuffix 是该路径
+// 所用 key 的末四位（key 短于 12 个字符时为空），用来核对 daemon 实际用的是
+// 哪把 key：key 不进配置指纹，daemon 带的是拉起它的会话的环境。
+type ProviderPathHealth struct {
+	State               string     `json:"state"`
+	BackoffUntil        *time.Time `json:"backoff_until,omitempty"`
+	ConsecutiveFailures int        `json:"consecutive_failures,omitempty"`
+	LastError           string     `json:"last_error,omitempty"`
+	LastFailureAt       *time.Time `json:"last_failure_at,omitempty"`
+	LastSuccessAt       *time.Time `json:"last_success_at,omitempty"`
+	KeySuffix           string     `json:"key_suffix,omitempty"`
+}
+
 // ProviderUsage 是本进程启动以来向模型服务商成功送审的用量累计（全部工作区
 // 合计），进入 daemon_status 的 provider_usage。
 type ProviderUsage struct {

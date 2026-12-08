@@ -210,7 +210,7 @@ embedding 地址、模型、维度和内置嵌入模板都没变时,新子树只
 | `start_codebase_retrieval` / `start_multi_codebase_retrieval` / `start_sync_workspace` | daemon 模式下提交异步任务,适合大仓库 |
 | `task_status` / `list_tasks` | 查询异步任务状态/找回最近任务 |
 | `workspace_status` | workspace revision、同步阶段、语义覆盖、provider 健康摘要、本进程启动以来该工作区的送审用量(`semantic.usage`,含被放弃的请求)、顶层目录文件计数(排除面可见) |
-| `daemon_status` | wrapper 与 daemon 的 build、pid、cache namespace、capability、本进程启动以来全部工作区的送审用量(`provider_usage`) |
+| `daemon_status` | wrapper 与 daemon 的 build、pid、cache namespace、capability、本进程启动以来全部工作区的送审用量(`provider_usage`),以及索引嵌入、查询嵌入、精排三条调用路径的状态(`provider_health`:是否在退避、连续失败次数、最近一次失败的时刻与原文、所用 key 的末四位) |
 | `repo_map` | 只读的仓库地图(按目录/文件聚合的索引概览,带预算截断与 `focus` 子树参数);冷仓返回 index_not_ready,不触发索引 |
 | `cancel_task` | 取消一个排队或运行中的异步任务 |
 | `list_workspaces` | 列出 daemon 已知的工作区及其状态摘要 |

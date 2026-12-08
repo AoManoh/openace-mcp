@@ -156,6 +156,53 @@ func (e *Engine) noteQueryUsage(workspaceKey string, counts reliability.UsageCou
 	}
 }
 
+// ProviderHealth 实现 engine.ProviderHealthReporter：索引嵌入、查询嵌入与精排
+// 三条路径的熔断器快照，加上各自所用 key 的末四位。没有配置的路径为空。
+func (e *Engine) ProviderHealth() engine.ProviderHealth {
+	var out engine.ProviderHealth
+	if e.embedClient != nil {
+		out.Embedding = pathHealth(e.embedClient.CircuitSnapshot(), e.embedCfg.APIKey)
+		out.Query = pathHealth(e.embedClient.QueryCircuitSnapshot(), e.embedCfg.APIKey)
+	}
+	if e.rerankCfg.Enabled && e.rerankClient != nil {
+		out.Rerank = pathHealth(e.rerankClient.CircuitSnapshot(), e.rerankCfg.APIKey)
+	}
+	return out
+}
+
+// pathHealth 把熔断器快照转成状态输出；时刻为零值时省略。
+func pathHealth(snap reliability.CircuitSnapshot, apiKey string) *engine.ProviderPathHealth {
+	h := &engine.ProviderPathHealth{
+		State:               snap.State,
+		ConsecutiveFailures: snap.ConsecutiveFailures,
+		LastError:           snap.LastError,
+		KeySuffix:           keySuffix(apiKey),
+	}
+	if !snap.BackoffUntil.IsZero() {
+		until := snap.BackoffUntil
+		h.BackoffUntil = &until
+	}
+	if !snap.LastFailureAt.IsZero() {
+		at := snap.LastFailureAt
+		h.LastFailureAt = &at
+	}
+	if !snap.LastSuccessAt.IsZero() {
+		at := snap.LastSuccessAt
+		h.LastSuccessAt = &at
+	}
+	return h
+}
+
+// keySuffix 返回 key 的末四位，供核对 daemon 实际用的是哪把 key；key 短于
+// 12 个字符时返回空，避免短 key 露出过大比例。
+func keySuffix(apiKey string) string {
+	apiKey = strings.TrimSpace(apiKey)
+	if len(apiKey) < 12 {
+		return ""
+	}
+	return apiKey[len(apiKey)-4:]
+}
+
 // ProviderUsage 返回本进程启动以来全部工作区成功送审、服务商报告的用量合计。
 func (e *Engine) ProviderUsage() engine.ProviderUsage {
 	var counts reliability.UsageCounts
