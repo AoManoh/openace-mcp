@@ -30,19 +30,19 @@ const (
 // 先发布的词法中间版本，或嵌入全部失败后发布的零覆盖 revision）。
 const semanticIndexEmptyReason = "semantic-index-empty"
 
-// coverageInsufficientReason 表示缺向量的文件超过 uncoveredFilesLimit 个：
-// 清单不再适合放进响应，调用方无从知道哪些文件没有经过语义检索。
-const coverageInsufficientReason = "semantic-coverage-insufficient"
-
-// uncoveredFilesLimit 是检索结果里能列出的未覆盖文件数上限。它按响应的
-// 可读长度取值，不是质量阈值。
+// uncoveredFilesLimit 是检索结果里逐个列出的未覆盖文件数上限。它按响应的
+// 可读长度取值，不是质量阈值：超过时只列前这么多个，其余按目录汇总，检索
+// 照常作答（部分覆盖由 semantic-coverage-partial 说明）。
 const uncoveredFilesLimit = 50
+
+// unlistedDirsLimit 是没列出的未覆盖文件按目录汇总时写出的目录数上限，其余
+// 目录只给个数。
+const unlistedDirsLimit = 10
 
 // gapSwitch 返回一条原因归哪一类：
 //   - semantic-unavailable：语义路跑不了，包括向量文件不可用
 //     （vector-data-unavailable）、查询嵌入失败（query-embedding-failed(类别)）、
-//     revision 没有任何向量（semantic-index-empty）、缺向量的文件多到列不下
-//     （semantic-coverage-insufficient）与维度探测尚未成功
+//     revision 没有任何向量（semantic-index-empty）与维度探测尚未成功
 //     （embedding-dimension-unresolved）。配置了 embedding 时这类原因总是拒绝，
 //     见 policyError。
 //   - rerank（OPENACE_RERANK_DEGRADE）：精排调用失败、无效响应或 token 预算
@@ -57,7 +57,7 @@ const uncoveredFilesLimit = 50
 //     （semantic-migration-blocked）。
 func gapSwitch(reason string) string {
 	switch {
-	case reason == "vector-data-unavailable", reason == semanticIndexEmptyReason, reason == coverageInsufficientReason, reason == dimensionUnresolvedReason, strings.HasPrefix(reason, "query-embedding-failed"):
+	case reason == "vector-data-unavailable", reason == semanticIndexEmptyReason, reason == dimensionUnresolvedReason, strings.HasPrefix(reason, "query-embedding-failed"):
 		return gapSemanticUnavailable
 	case strings.HasPrefix(reason, "rerank-skipped"), reason == "rerank-partial-response":
 		return gapRerank
@@ -156,7 +156,7 @@ func (e *Engine) manifestGaps(m *index.Manifest) []qualityGap {
 // “已嵌入 0、待嵌入 0”会让人误以为没有内容等待嵌入。
 func (e *Engine) withBuildProgress(gaps []qualityGap, workspaceKey string) []qualityGap {
 	for i, gap := range gaps {
-		if gap.reason != semanticIndexEmptyReason && gap.reason != coverageInsufficientReason {
+		if gap.reason != semanticIndexEmptyReason {
 			continue
 		}
 		e.mu.Lock()
@@ -174,50 +174,117 @@ func (e *Engine) withBuildProgress(gaps []qualityGap, workspaceKey string) []qua
 	return gaps
 }
 
-// coverageListing 列出所服务 revision 中语义覆盖有缺口的文件：uncovered 是
-// 还有 chunk 没有向量、也没有被 provider 拒绝的文件；rejected 是含被拒绝
-// chunk 的文件，最多列 uncoveredFilesLimit 个，rejectedTotal 是总数。两份
-// 清单按路径排序。未覆盖文件超过 uncoveredFilesLimit 个时返回
-// semantic-coverage-insufficient 缺口，调用方按语义路不可用处理。只在
-// manifest 显示覆盖不完整或有被拒绝内容时调用，覆盖完整的常态没有开销。
-func coverageListing(m *index.Manifest) (uncovered, rejected []string, rejectedTotal int, gap *qualityGap) {
+// coverageGaps 是所服务 revision 中语义覆盖有缺口的文件，由 coverageListing
+// 列出，写进正文开头的 [COVERAGE] 行与结构化字段。
+type coverageGaps struct {
+	// uncovered 是还有 chunk 没有向量、也没有被 provider 拒绝的文件，按路径
+	// 排序，最多 uncoveredFilesLimit 个；uncoveredTotal 是这类文件的总数。
+	uncovered      []string
+	uncoveredTotal int
+	// unlistedDirs 把超出上限、没有逐个列出的未覆盖文件按所在目录（最多取前
+	// 两级）汇总，文件多的在前，最多 unlistedDirsLimit 个；unlistedDirsOther
+	// 是其余目录的个数。调用方据此知道还有哪些地方没有经过语义检索。
+	unlistedDirs      []dirCount
+	unlistedDirsOther int
+	// rejected 是含被 provider 拒绝 chunk 的文件，最多 uncoveredFilesLimit 个，
+	// rejectedTotal 是总数。
+	rejected      []string
+	rejectedTotal int
+}
+
+// dirCount 是一个目录与其中没有逐个列出的未覆盖文件数。
+type dirCount struct {
+	dir   string
+	files int
+}
+
+// coverageListing 列出所服务 revision 中语义覆盖有缺口的文件，两份清单按
+// 路径排序。未覆盖文件超过 uncoveredFilesLimit 个时只列前这么多个，其余按
+// 目录汇总，不再按语义路不可用拒绝作答：缺口在文件与目录层面都写明了，
+// 调用方据此自己查这些地方，不把没检索到当成不存在；需要缺口即报错时用
+// OPENACE_QUALITY_STRICT=on（由 semantic-coverage-partial 拒绝）。原来列不
+// 下就拒绝，provider 故障期间缺口随改动越积越多，切分支等一次改动超过 50 个
+// 文件时补嵌追上之前也一律报错。只在 manifest 显示覆盖不完整或有被拒绝内容
+// 时调用，覆盖完整的常态没有开销。
+func coverageListing(m *index.Manifest) coverageGaps {
+	var g coverageGaps
 	for path, entry := range m.Files {
 		if entry.RejectedChunks > 0 {
-			rejected = append(rejected, path)
+			g.rejected = append(g.rejected, path)
 		}
 		if entry.CoveredChunks+entry.RejectedChunks < entry.ChunkCount {
-			uncovered = append(uncovered, path)
+			g.uncovered = append(g.uncovered, path)
 		}
 	}
-	sort.Strings(uncovered)
-	sort.Strings(rejected)
-	rejectedTotal = len(rejected)
-	if len(rejected) > uncoveredFilesLimit {
-		rejected = rejected[:uncoveredFilesLimit]
+	sort.Strings(g.uncovered)
+	sort.Strings(g.rejected)
+	g.uncoveredTotal = len(g.uncovered)
+	g.rejectedTotal = len(g.rejected)
+	if len(g.rejected) > uncoveredFilesLimit {
+		g.rejected = g.rejected[:uncoveredFilesLimit]
 	}
-	if len(uncovered) > uncoveredFilesLimit {
-		gap = &qualityGap{
-			reason: coverageInsufficientReason,
-			detail: fmt.Errorf("%d files still have chunks without vectors (semantic_coverage=%s), more than the %d that can be listed; semantic search would miss them", len(uncovered), coveragePercent(m), uncoveredFilesLimit),
+	if len(g.uncovered) > uncoveredFilesLimit {
+		counts := map[string]int{}
+		for _, path := range g.uncovered[uncoveredFilesLimit:] {
+			counts[summaryDir(path)]++
 		}
-		return nil, rejected, rejectedTotal, gap
+		for dir, files := range counts {
+			g.unlistedDirs = append(g.unlistedDirs, dirCount{dir: dir, files: files})
+		}
+		sort.Slice(g.unlistedDirs, func(i, j int) bool {
+			if g.unlistedDirs[i].files != g.unlistedDirs[j].files {
+				return g.unlistedDirs[i].files > g.unlistedDirs[j].files
+			}
+			return g.unlistedDirs[i].dir < g.unlistedDirs[j].dir
+		})
+		if len(g.unlistedDirs) > unlistedDirsLimit {
+			g.unlistedDirsOther = len(g.unlistedDirs) - unlistedDirsLimit
+			g.unlistedDirs = g.unlistedDirs[:unlistedDirsLimit]
+		}
+		g.uncovered = g.uncovered[:uncoveredFilesLimit]
 	}
-	return uncovered, rejected, rejectedTotal, nil
+	return g
+}
+
+// summaryDir 返回汇总用的目录：文件所在目录最多取前两级并以 / 结尾，位于
+// 工作区根的文件记为 "./"。
+func summaryDir(path string) string {
+	parts := strings.Split(path, "/")
+	if len(parts) <= 1 {
+		return "./"
+	}
+	parts = parts[:len(parts)-1]
+	if len(parts) > 2 {
+		parts = parts[:2]
+	}
+	return strings.Join(parts, "/") + "/"
 }
 
 // coverageNote 在正文开头写出语义检索没有覆盖的文件，调用方据此自己查这些
-// 文件，不把没检索到当成不存在。
-func coverageNote(uncovered, rejected []string, rejectedTotal int) string {
+// 文件，不把没检索到当成不存在。未覆盖文件多于逐个列出的上限时，补写没列出
+// 的数量与所在目录。
+func coverageNote(g coverageGaps) string {
 	var b strings.Builder
-	if len(uncovered) > 0 {
-		fmt.Fprintf(&b, "[COVERAGE] semantic search does not cover these %d files yet (chunks without vectors); only lexical matching can find them: %s\n", len(uncovered), strings.Join(uncovered, ", "))
-	}
-	if len(rejected) > 0 {
-		more := ""
-		if rejectedTotal > len(rejected) {
-			more = fmt.Sprintf(" (+%d more)", rejectedTotal-len(rejected))
+	if g.uncoveredTotal > 0 {
+		fmt.Fprintf(&b, "[COVERAGE] semantic search does not cover these %d files yet (chunks without vectors); only lexical matching can find them: %s", g.uncoveredTotal, strings.Join(g.uncovered, ", "))
+		if unlisted := g.uncoveredTotal - len(g.uncovered); unlisted > 0 {
+			dirs := make([]string, 0, len(g.unlistedDirs)+1)
+			for _, d := range g.unlistedDirs {
+				dirs = append(dirs, fmt.Sprintf("%s (%d)", d.dir, d.files))
+			}
+			if g.unlistedDirsOther > 0 {
+				dirs = append(dirs, fmt.Sprintf("+%d more directories", g.unlistedDirsOther))
+			}
+			fmt.Fprintf(&b, "; %d more not listed, in: %s", unlisted, strings.Join(dirs, ", "))
 		}
-		fmt.Fprintf(&b, "[COVERAGE] the embedding provider rejected some chunks in these %d files; those chunks are found only by lexical matching: %s%s\n", rejectedTotal, strings.Join(rejected, ", "), more)
+		b.WriteString("\n")
+	}
+	if len(g.rejected) > 0 {
+		more := ""
+		if g.rejectedTotal > len(g.rejected) {
+			more = fmt.Sprintf(" (+%d more)", g.rejectedTotal-len(g.rejected))
+		}
+		fmt.Fprintf(&b, "[COVERAGE] the embedding provider rejected some chunks in these %d files; those chunks are found only by lexical matching: %s%s\n", g.rejectedTotal, strings.Join(g.rejected, ", "), more)
 	}
 	if b.Len() > 0 {
 		b.WriteString("\n")

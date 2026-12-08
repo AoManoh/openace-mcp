@@ -342,11 +342,9 @@ type retrieval struct {
 	// OPENACE_QUALITY_STRICT 判定的输入，不进入 Result。
 	rerankSent    int
 	rerankApplied bool
-	// uncovered、rejectedFiles 与 rejectedTotal 来自 coverageListing：缺向量
-	// 的文件与含被 provider 拒绝 chunk 的文件，写进正文开头与结构化字段。
-	uncovered     []string
-	rejectedFiles []string
-	rejectedTotal int
+	// covGaps 来自 coverageListing：缺向量的文件（超过上限时另有总数与目录
+	// 汇总）与含被 provider 拒绝 chunk 的文件，写进正文开头与结构化字段。
+	covGaps coverageGaps
 	// freshness 在用旧 revision 降级作答时非空，渲染为横幅下的 [INDEX] 行并进入
 	// Result.IndexFreshness（见 index_freshness.go）。
 	freshness *engine.IndexFreshness
@@ -392,7 +390,7 @@ func (e *Engine) Search(ctx context.Context, req engine.SearchRequest) (engine.R
 	if renderErr != nil {
 		return engine.Result{}, renderErr
 	}
-	text := coverageNote(out.uncovered, out.rejectedFiles, out.rejectedTotal) + rendered.text
+	text := coverageNote(out.covGaps) + rendered.text
 	if out.timings != nil {
 		out.timings.RenderMs = time.Since(renderStart).Milliseconds()
 		out.timings.TotalMs = time.Since(out.started).Milliseconds()
@@ -423,8 +421,9 @@ func (e *Engine) Search(ctx context.Context, req engine.SearchRequest) (engine.R
 	result.DegradedReason = degradedReason
 	result.SemanticCoverage = out.coverage
 	result.RerankSent = out.rerankSent
-	result.UncoveredFiles = out.uncovered
-	result.ProviderRejectedFiles = out.rejectedFiles
+	result.UncoveredFiles = out.covGaps.uncovered
+	result.UncoveredFilesTotal = out.covGaps.uncoveredTotal
+	result.ProviderRejectedFiles = out.covGaps.rejected
 	if e.semanticEnabled() {
 		result.EmbeddingProfile = fmt.Sprintf("%s/%s/%d",
 			e.embedCfg.ProviderType, e.embedCfg.Model, e.embedCfg.Dimension)
@@ -682,16 +681,11 @@ func (e *Engine) retrieve(ctx context.Context, req engine.SearchRequest) (retrie
 	}
 	gaps = append(gaps, revisionGaps...)
 	// 部分覆盖或有被拒绝内容时列出相关文件，调用方据此自己查这些文件；
-	// 缺向量的文件多到列不下时按语义路不可用报错。覆盖完整时不遍历文件表。
-	var uncovered, rejectedFiles []string
-	rejectedTotal := 0
+	// 缺向量的文件超过逐个列出的上限时另写总数与所在目录，照常作答。覆盖
+	// 完整时不遍历文件表。
+	var covGaps coverageGaps
 	if e.semanticEnabled() && (handle.manifest.RejectedCount > 0 || !handle.manifest.SemanticComplete()) {
-		var listGap *qualityGap
-		uncovered, rejectedFiles, rejectedTotal, listGap = coverageListing(handle.manifest)
-		if listGap != nil {
-			e.releaseHandle(handle)
-			return retrieval{}, e.policyError(e.withBuildProgress([]qualityGap{*listGap}, workspaceKey))
-		}
+		covGaps = coverageListing(handle.manifest)
 	}
 
 	lexStart := time.Now()
@@ -787,13 +781,11 @@ func (e *Engine) retrieve(ctx context.Context, req engine.SearchRequest) (retrie
 		handle: handle, ordered: ordered, mode: mode,
 		reasons: gapReasonList(gaps), coverage: coverage, syncResult: syncResult,
 		rerankSent: rerankSent, rerankApplied: rerankApplied,
-		queryPlan:     planLabel,
-		timings:       timings,
-		started:       started,
-		uncovered:     uncovered,
-		rejectedFiles: rejectedFiles,
-		rejectedTotal: rejectedTotal,
-		freshness:     freshness,
+		queryPlan: planLabel,
+		timings:   timings,
+		started:   started,
+		covGaps:   covGaps,
+		freshness: freshness,
 	}
 	return out, nil
 }

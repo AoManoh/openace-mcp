@@ -680,6 +680,7 @@ func retrievalStructured(result engine.Result) map[string]any {
 	}
 	if len(result.UncoveredFiles) > 0 {
 		fields["uncovered_files"] = result.UncoveredFiles
+		fields["uncovered_files_total"] = result.UncoveredFilesTotal
 	}
 	if len(result.ProviderRejectedFiles) > 0 {
 		fields["provider_rejected_files"] = result.ProviderRejectedFiles

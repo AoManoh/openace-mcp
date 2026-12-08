@@ -837,9 +837,9 @@ func (e *Engine) hasServableRevision(ref engine.WorkspaceRef) bool {
 }
 
 // answerableRevision 报告该工作区现有 revision 能否按现行政策作答：能取得句柄，
-// 而且以它作答时带上的原因 reason（index-building 或 index-refreshing）、它的
-// manifest 已能说明的缺口（manifestGaps）与缺向量文件过多的缺口
-// （coverageListing）都不被 policyError 拒绝，与检索最后的判定是同一套规则。
+// 而且以它作答时带上的原因 reason（index-building 或 index-refreshing）与它的
+// manifest 已能说明的缺口（manifestGaps）都不被 policyError 拒绝，与检索最后
+// 的判定是同一套规则。
 // ETA 提前放弃等待与首触快路径只在它为真时生效。没有 revision 时提前放弃只是
 // 把错误提前返回；首次构建先发布的词法中间 revision 没有向量，配置了 embedding
 // 时一定被拒绝，按它放弃等待同样只是提前报错，而小仓首建本来能在上限内等到
@@ -856,11 +856,6 @@ func (e *Engine) answerableRevision(ref engine.WorkspaceRef, reason string) bool
 	}
 	defer e.releaseHandle(handle)
 	gaps := append([]qualityGap{{reason: reason}}, e.manifestGaps(handle.manifest)...)
-	if e.semanticEnabled() && (handle.manifest.RejectedCount > 0 || !handle.manifest.SemanticComplete()) {
-		if _, _, _, listGap := coverageListing(handle.manifest); listGap != nil {
-			gaps = append(gaps, *listGap)
-		}
-	}
 	return e.policyError(gaps) == nil
 }
 

@@ -33,35 +33,75 @@ func syntheticCoverageManifest(total, uncovered, rejected int) *index.Manifest {
 	}
 }
 
-// TestCoverageListingLimit：未覆盖文件恰好 50 个时全部列出、不报错；51 个时
-// 返回 semantic-coverage-insufficient 缺口且不返回清单。含被拒绝 chunk 的
-// 文件最多列 50 个，总数另行返回；被拒绝的 chunk 不让文件算作未覆盖。
+// TestCoverageListingLimit：未覆盖文件恰好 50 个时全部列出；超过 50 个时只列
+// 前 50 个（按路径排序），另给总数与没列出的文件所在目录，不返回拒绝作答的缺口
+// （配置了 embedding 时照常作答，部分覆盖由 semantic-coverage-partial 横幅说明，
+// OPENACE_QUALITY_STRICT=on 时由同一原因拒绝）。含被拒绝 chunk 的文件最多列
+// 50 个，总数另行返回；被拒绝的 chunk 不让文件算作未覆盖。
 func TestCoverageListingLimit(t *testing.T) {
 	m := syntheticCoverageManifest(200, uncoveredFilesLimit, 70)
-	uncovered, rejected, rejectedTotal, gap := coverageListing(m)
-	if gap != nil || len(uncovered) != uncoveredFilesLimit {
-		t.Fatalf("恰好 %d 个未覆盖文件应全部列出: listed=%d gap=%v", uncoveredFilesLimit, len(uncovered), gap)
+	g := coverageListing(m)
+	if len(g.uncovered) != uncoveredFilesLimit || g.uncoveredTotal != uncoveredFilesLimit || len(g.unlistedDirs) != 0 {
+		t.Fatalf("恰好 %d 个未覆盖文件应全部列出: listed=%d total=%d dirs=%v", uncoveredFilesLimit, len(g.uncovered), g.uncoveredTotal, g.unlistedDirs)
 	}
-	if len(rejected) != uncoveredFilesLimit || rejectedTotal != 70 {
-		t.Fatalf("被拒绝文件应列 %d 个、总数 70: listed=%d total=%d", uncoveredFilesLimit, len(rejected), rejectedTotal)
+	if len(g.rejected) != uncoveredFilesLimit || g.rejectedTotal != 70 {
+		t.Fatalf("被拒绝文件应列 %d 个、总数 70: listed=%d total=%d", uncoveredFilesLimit, len(g.rejected), g.rejectedTotal)
 	}
-	for _, path := range rejected {
-		if containsString(uncovered, path) {
+	for _, path := range g.rejected {
+		if containsString(g.uncovered, path) {
 			t.Fatalf("只含被拒绝 chunk 的文件不算未覆盖: %s", path)
 		}
 	}
-	note := coverageNote(uncovered, rejected, rejectedTotal)
-	if !strings.Contains(note, "these 50 files yet") || !strings.Contains(note, "(+20 more)") {
-		t.Fatalf("正文提示应写明数量与未列出的部分: %q", note)
+	note := coverageNote(g)
+	if !strings.Contains(note, "these 50 files yet") || !strings.Contains(note, "(+20 more)") || strings.Contains(note, "not listed") {
+		t.Fatalf("正文提示应写明数量与未列出的被拒绝文件: %q", note)
 	}
 
 	m = syntheticCoverageManifest(200, uncoveredFilesLimit+1, 0)
-	uncovered, _, _, gap = coverageListing(m)
-	if gap == nil || gap.reason != coverageInsufficientReason || uncovered != nil {
-		t.Fatalf("51 个未覆盖文件应返回缺口且不列清单: uncovered=%d gap=%v", len(uncovered), gap)
+	g = coverageListing(m)
+	if len(g.uncovered) != uncoveredFilesLimit || g.uncoveredTotal != uncoveredFilesLimit+1 {
+		t.Fatalf("51 个未覆盖文件应列出前 %d 个并给出总数: listed=%d total=%d", uncoveredFilesLimit, len(g.uncovered), g.uncoveredTotal)
 	}
-	if gapSwitch(gap.reason) != gapSemanticUnavailable || !strings.Contains(gap.detail.Error(), "51 files") {
-		t.Fatalf("缺口应归入语义路不可用并写明文件数: %v", gap.detail)
+	if len(g.unlistedDirs) != 1 || g.unlistedDirs[0].dir != "dir050/" || g.unlistedDirs[0].files != 1 {
+		t.Fatalf("没列出的那个文件应汇总到 dir050/: %v", g.unlistedDirs)
+	}
+	note = coverageNote(g)
+	if !strings.Contains(note, "these 51 files yet") || !strings.Contains(note, "1 more not listed, in: dir050/ (1)") {
+		t.Fatalf("正文提示应写明总数、未列出的数量与所在目录: %q", note)
+	}
+}
+
+// TestCoverageListingDirectorySummary：没列出的缺向量文件按所在目录（最多取前
+// 两级）汇总，文件多的目录在前，最多写 unlistedDirsLimit 个，其余目录只给个数。
+func TestCoverageListingDirectorySummary(t *testing.T) {
+	files := map[string]index.FileEntry{}
+	add := func(path string) {
+		files[path] = index.FileEntry{ContentHash: path, ChunkCount: 2, CoveredChunks: 1}
+	}
+	for i := 0; i < uncoveredFilesLimit; i++ {
+		add(fmt.Sprintf("a/listed%03d.go", i))
+	}
+	for i := 0; i < 30; i++ {
+		add(fmt.Sprintf("packages/server/src/deep/f%03d.ts", i))
+	}
+	for i := 0; i < 12; i++ {
+		add(fmt.Sprintf("z%02d/one.md", i))
+	}
+	add("README-extra.md")
+	m := &index.Manifest{Revision: "rev-dirs", Files: files, Counts: index.Counts{Files: len(files), Chunks: 2 * len(files)}, VectorCount: len(files)}
+	g := coverageListing(m)
+	if g.uncoveredTotal != uncoveredFilesLimit+43 || len(g.uncovered) != uncoveredFilesLimit {
+		t.Fatalf("总数或列出数不对: total=%d listed=%d", g.uncoveredTotal, len(g.uncovered))
+	}
+	if len(g.unlistedDirs) != unlistedDirsLimit || g.unlistedDirs[0].dir != "packages/server/" || g.unlistedDirs[0].files != 30 {
+		t.Fatalf("文件最多的目录应排第一并截到前两级: %v", g.unlistedDirs)
+	}
+	if g.unlistedDirsOther != 13-unlistedDirsLimit+1 {
+		t.Fatalf("超出上限的目录数不对: other=%d dirs=%v", g.unlistedDirsOther, g.unlistedDirs)
+	}
+	note := coverageNote(g)
+	if !strings.Contains(note, "43 more not listed, in: packages/server/ (30)") || !strings.Contains(note, fmt.Sprintf("+%d more directories", g.unlistedDirsOther)) {
+		t.Fatalf("目录汇总文本不对: %q", note)
 	}
 }
 
