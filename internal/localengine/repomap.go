@@ -37,8 +37,10 @@ type mapFile struct {
 
 // RepoMap 实现 engine.RepoMapper，按下列顺序处理请求：
 //   - 工作区引用带 profile id、ctx 已取消或目录解析失败：原样返回错误。
-//   - 工作区没有可打开的已发布 revision：返回 index_not_ready 错误并在
-//     文本中给出下一步动作，不触发同步（理由见文件头）。
+//   - 工作区没有可打开的已发布 revision：目录不存在或不是目录时按请求类
+//     错误返回；否则返回 index_not_ready 错误并在文本中给出下一步动作，不
+//     触发同步（理由见文件头）。这一步只读，不为没有索引的工作区建子树；
+//     源目录已删除但磁盘上有 revision 时照常作答。
 //   - 按 focus 过滤后没有文件：指定了 focus 时按请求类错误返回（前缀
 //     不匹配任何已索引文件）；未指定 focus 说明当前 revision 没有文件，
 //     同样返回 index_not_ready。
@@ -53,12 +55,23 @@ func (e *Engine) RepoMap(ctx context.Context, req engine.RepoMapRequest) (engine
 	if err := ctx.Err(); err != nil {
 		return engine.Result{}, err
 	}
-	_, workspaceKey, err := e.resolveRoot(req.Workspace.DirectoryPath)
+	root, workspaceKey, err := e.resolveRoot(req.Workspace.DirectoryPath)
 	if err != nil {
 		return engine.Result{}, err
 	}
-	handle, err := e.acquireHandle(workspaceKey)
+	store, err := e.existingStore(workspaceKey)
 	if err != nil {
+		return engine.Result{}, err
+	}
+	var handle *revisionHandle
+	if store != nil {
+		handle, _ = e.acquireHandle(workspaceKey)
+	}
+	if handle == nil {
+		// 目录不存在时报请求类错误，不提示调用方去同步一个不存在的目录。
+		if err := workspaceDirError(root.CanonicalPath); err != nil {
+			return engine.Result{}, err
+		}
 		// 打不开任何已发布 revision 时不在这里触发同步，直接报
 		// index_not_ready 并告诉调用方先跑检索或同步工具。
 		return engine.Result{}, fmt.Errorf("index_not_ready: no published revision for this workspace yet; run codebase_retrieval or sync_workspace first (repo_map never triggers indexing or provider calls)")

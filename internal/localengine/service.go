@@ -265,6 +265,12 @@ func pendingRoot(ref engine.WorkspaceRef) (pathutil.WorkspaceRoot, error) {
 	if err != nil {
 		return pathutil.WorkspaceRoot{}, engine.AsInvalidRequest(err)
 	}
+	// 维度待定时 Engine 还没有构造，读不到索引子树，也就没有已删除工作区的
+	// 状态可报告；目录不存在一律按请求类错误返回。改动前这里不检查目录，
+	// workspace_status 对不存在的路径返回 idle。
+	if err := workspaceDirError(root.CanonicalPath); err != nil {
+		return pathutil.WorkspaceRoot{}, err
+	}
 	return root, nil
 }
 

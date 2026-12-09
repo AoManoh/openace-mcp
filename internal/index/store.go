@@ -56,13 +56,19 @@ func NewStore(cacheDir string, namespace string, workspaceKey string, profileKey
 	if cacheDir == "" || namespace == "" || workspaceKey == "" || profileKey == "" {
 		return nil, errors.New("index store 需要非空的 cache/namespace/workspace/profile 标识")
 	}
-	root := filepath.Join(cacheDir, namespace, "engines", "local-hybrid", workspaceKey, profileKey)
+	root := StoreRoot(cacheDir, namespace, workspaceKey, profileKey)
 	for _, sub := range []string{manifestsDir, segmentsDir, stagingDir} {
 		if err := os.MkdirAll(filepath.Join(root, sub), dirPerm); err != nil {
 			return nil, err
 		}
 	}
 	return &Store{root: root}, nil
+}
+
+// StoreRoot 返回 NewStore 为该工作区与配置建立的子树根目录，不创建任何目录。
+// 只读入口据此判断子树是否已经存在，避免为没有索引的工作区建出空子树。
+func StoreRoot(cacheDir string, namespace string, workspaceKey string, profileKey string) string {
+	return filepath.Join(cacheDir, namespace, "engines", "local-hybrid", workspaceKey, profileKey)
 }
 
 // Root 返回该 Store 的根目录（供状态上报）。

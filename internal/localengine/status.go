@@ -687,8 +687,10 @@ func (e *Engine) attachSemantic(status *engine.WorkspaceStatus, tracker *wsStatu
 
 // WorkspaceStatus 实现 engine.WorkspaceInspector，返回单个工作区的状态。
 // 内存里有跟踪器时直接取快照；没有（daemon 刚启动）时从磁盘上的可用
-// manifest 恢复视图并建立跟踪器；磁盘上也没有 revision 时返回 idle 状态，
-// 只带 provider 配置视图。
+// manifest 恢复视图并建立跟踪器；磁盘上也没有 revision 时，目录存在则返回
+// idle 状态，只带 provider 配置视图，目录不存在或不是目录则按请求类错误返回。
+// 源目录已删除但内存里有跟踪器或磁盘上有 revision 的工作区照常报告：pathutil
+// 为此保留不存在路径的词法规范化。这条路径只读，不为没有索引的工作区建子树。
 func (e *Engine) WorkspaceStatus(ctx context.Context, ref engine.WorkspaceRef) (engine.WorkspaceStatus, error) {
 	if err := rejectProfileID(ref); err != nil {
 		return engine.WorkspaceStatus{}, err
@@ -713,24 +715,32 @@ func (e *Engine) WorkspaceStatus(ctx context.Context, ref engine.WorkspaceRef) (
 		return snapshot, nil
 	}
 	// 内存里没有跟踪器（daemon 刚启动）：从磁盘上的 manifest 恢复视图。
-	store, err := e.storeFor(workspaceKey)
+	store, err := e.existingStore(workspaceKey)
 	if err != nil {
 		return engine.WorkspaceStatus{}, err
 	}
-	manifest, _, err := store.ResolveUsable()
-	if err != nil {
-		if isNoRevision(err) {
-			cold := engine.WorkspaceStatus{
-				DirectoryPath: root.CanonicalPath,
-				PathKind:      string(root.PathKind),
-				HostOS:        root.HostOS,
-				Engine:        EngineID,
-				Stage:         engine.IndexStageIdle,
-			}
-			e.attachSemantic(&cold, nil)
-			return cold, nil
+	var manifest *index.Manifest
+	if store != nil {
+		manifest, _, err = store.ResolveUsable()
+		if err != nil && !isNoRevision(err) {
+			return engine.WorkspaceStatus{}, err
 		}
-		return engine.WorkspaceStatus{}, err
+	}
+	if manifest == nil {
+		// 没有任何可报告的状态时才检查目录：改动前不存在的路径在这里返回
+		// idle，调用方看不出路径写错。
+		if err := workspaceDirError(root.CanonicalPath); err != nil {
+			return engine.WorkspaceStatus{}, err
+		}
+		cold := engine.WorkspaceStatus{
+			DirectoryPath: root.CanonicalPath,
+			PathKind:      string(root.PathKind),
+			HostOS:        root.HostOS,
+			Engine:        EngineID,
+			Stage:         engine.IndexStageIdle,
+		}
+		e.attachSemantic(&cold, nil)
+		return cold, nil
 	}
 	tracker := e.statusFor(root, workspaceKey)
 	tracker.ready(manifest, revisionCount(store, manifest))

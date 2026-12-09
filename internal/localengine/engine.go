@@ -529,6 +529,46 @@ func (e *Engine) storeFor(workspaceKey string) (*index.Store, error) {
 	return store, nil
 }
 
+// existingStore 返回该工作区在磁盘上已有的 Store；子树还不存在时返回 nil，不建
+// 目录。workspace_status、repo_map 这类只读入口用它代替 storeFor：storeFor 经
+// index.NewStore 建出 manifests、segments、staging 三个目录并把 Store 缓存进
+// e.stores，对不存在或还没同步过的目录会留下空子树。这样的子树没有
+// workspace.json，回收按“读不到源目录”保留；daemon 运行期间还因为在 e.stores
+// 里被当成正在使用。
+func (e *Engine) existingStore(workspaceKey string) (*index.Store, error) {
+	e.mu.Lock()
+	store, ok := e.stores[workspaceKey]
+	e.mu.Unlock()
+	if ok {
+		return store, nil
+	}
+	cache, err := workspace.CurrentCacheSnapshot()
+	if err != nil {
+		return nil, err
+	}
+	if _, err := os.Stat(index.StoreRoot(cache.Dir, cache.Namespace, workspaceKey, e.storeProfile)); err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return nil, nil
+		}
+		return nil, err
+	}
+	return e.storeFor(workspaceKey)
+}
+
+// workspaceDirError 在 path 不存在或不是目录时返回请求类错误（daemon 据此返回
+// 400），否则返回 nil。os.Stat 跟随符号链接，链接指向不存在的目标同样按不存在
+// 处理；没有读权限的目录 stat 能通过，交给扫描阶段按既有错误处理。
+func workspaceDirError(path string) error {
+	info, err := os.Stat(path)
+	if err != nil {
+		return engine.AsInvalidRequest(fmt.Errorf("workspace directory does not exist: %s", path))
+	}
+	if !info.IsDir() {
+		return engine.AsInvalidRequest(fmt.Errorf("workspace path is not a directory: %s", path))
+	}
+	return nil
+}
+
 // acquireWriteLock 获取并缓存该工作区的跨进程写锁。已缓存的锁先复验仍
 // 归自己持有：心跳超时后锁可能被其他进程接管。首次拿到锁后以所有者身份
 // 清理残留 staging 与孤儿 segment，清理失败释放锁并报错。登记时发现引擎
@@ -946,10 +986,8 @@ func (e *Engine) syncWorkspaceOutcome(ctx context.Context, ref engine.WorkspaceR
 	// 的 502，真实原因藏在 stage=failed 里。os.Stat 跟随符号链接，链接指向
 	// 不存在的目标同样按不存在处理；没有读权限的目录 stat 能通过，交给
 	// 扫描阶段按既有错误处理。
-	if info, statErr := os.Stat(ref.DirectoryPath); statErr != nil {
-		return engine.Result{}, nil, engine.AsInvalidRequest(fmt.Errorf("workspace directory does not exist: %s", ref.DirectoryPath))
-	} else if !info.IsDir() {
-		return engine.Result{}, nil, engine.AsInvalidRequest(fmt.Errorf("workspace path is not a directory: %s", ref.DirectoryPath))
+	if err := workspaceDirError(ref.DirectoryPath); err != nil {
+		return engine.Result{}, nil, err
 	}
 	root, workspaceKey, err := e.resolveRoot(ref.DirectoryPath)
 	if err != nil {
