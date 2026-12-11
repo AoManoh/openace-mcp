@@ -395,6 +395,15 @@ type ignoreRule struct {
 	negated  bool
 	dirOnly  bool
 	anchored bool
+
+	// 以下预计算字段由 parseIgnoreRulesWithBase 在构造规则时一次填好，
+	// 将与路径无关的切分、通配判定与前缀拼接移出热路径，不改变六个原有字段的语义。
+	pathPattern     bool
+	doubleStar      bool
+	literal         bool
+	segments        []string
+	basePrefix      string
+	requiredLiteral string
 }
 
 type ignoreLayer int
@@ -460,6 +469,10 @@ func parseIgnoreRulesWithBase(data string, base string, layer ignoreLayer) ignor
 	if base == "." {
 		base = ""
 	}
+	basePrefix := ""
+	if base != "" {
+		basePrefix = base + "/"
+	}
 	for _, line := range strings.Split(data, "\n") {
 		line = strings.TrimSpace(line)
 		if line == "" || strings.HasPrefix(line, "#") {
@@ -481,16 +494,68 @@ func parseIgnoreRulesWithBase(data string, base string, layer ignoreLayer) ignor
 		if line == "" || line == "." {
 			continue
 		}
+		// path.Match 仅将 * ? [ \ 视为通配或转义元字符；不含这四种字符时
+		// doubleStar 必为假，且 path.Match(pattern, value) 与字面相等等价。
+		literal := !strings.ContainsAny(line, `*?[\`)
+		pathPattern := strings.Contains(line, "/") || anchored
+		var doubleStar bool
+		var segments []string
+		if !literal && strings.Contains(line, "**") {
+			parts := strings.Split(line, "/")
+			for _, seg := range parts {
+				if seg == "**" {
+					doubleStar = true
+					segments = parts
+					break
+				}
+			}
+		}
+		var requiredLiteral string
+		if !pathPattern {
+			if literal {
+				requiredLiteral = line
+			} else {
+				requiredLiteral = extractRequiredLiteral(line)
+			}
+		}
 		rules = append(rules, ignoreRule{
-			pattern:  line,
-			base:     base,
-			layer:    layer,
-			negated:  negated,
-			dirOnly:  dirOnly,
-			anchored: anchored,
+			pattern:         line,
+			base:            base,
+			layer:           layer,
+			negated:         negated,
+			dirOnly:         dirOnly,
+			anchored:        anchored,
+			pathPattern:     pathPattern,
+			doubleStar:      doubleStar,
+			literal:         literal,
+			segments:        segments,
+			basePrefix:      basePrefix,
+			requiredLiteral: requiredLiteral,
 		})
 	}
 	return rules
+}
+
+// extractRequiredLiteral 提取单段模式命中所必需的最长连续字面片段（长度相同取靠前者）。
+// 只扫描首个 '[' 或 '\' 之前的前缀并按 '*'、'?' 切分：该前缀内不含字符类与转义，
+// 连续非通配字节在 pathpkg.Match 与字面相等两条路径下都必须原样出现在命中段中。
+func extractRequiredLiteral(pattern string) string {
+	end := len(pattern)
+	if i := strings.IndexAny(pattern, `[\`); i >= 0 {
+		end = i
+	}
+	prefix := pattern[:end]
+	best := ""
+	start := 0
+	for i := 0; i <= len(prefix); i++ {
+		if i == len(prefix) || prefix[i] == '*' || prefix[i] == '?' {
+			if i-start > len(best) {
+				best = prefix[start:i]
+			}
+			start = i + 1
+		}
+	}
+	return best
 }
 
 // ruleFrame 是目录栈上的一层规则(dirRel="" 为根帧:内置默认 + 根级
@@ -525,22 +590,36 @@ func (s *ruleStack) unwindTo(rel string) {
 
 // Match 语义与 ignoreRules.Match 一致:先非 include 层后 include 层,
 // 同层内后加载(更深目录)者胜;帧序即加载序。
+// 按下标取规则指针调用匹配方法，避免每条规则在热路径上值拷贝结构体；
+// 当 ignored 已等于 !rule.negated 时该条规则即使命中也不会改变结果，可跳过求值。
 func (s ruleStack) Match(rel string, isDir bool) bool {
 	rel = pathpkg.Clean(filepath.ToSlash(rel))
 	if rel == "." || rel == "" {
 		return false
 	}
 	ignored := false
-	for _, frame := range s {
-		for _, rule := range frame.rules {
-			if rule.layer != ignoreLayerOpenace && rule.matches(rel, isDir) {
+	hasOpenace := false
+	for fi := range s {
+		rules := s[fi].rules
+		for ri := range rules {
+			rule := &rules[ri]
+			if rule.layer == ignoreLayerOpenace {
+				hasOpenace = true
+				continue
+			}
+			if ignored == rule.negated && rule.matches(rel, isDir) {
 				ignored = !rule.negated
 			}
 		}
 	}
-	for _, frame := range s {
-		for _, rule := range frame.rules {
-			if rule.layer == ignoreLayerOpenace && rule.matches(rel, isDir) {
+	if !hasOpenace {
+		return ignored
+	}
+	for fi := range s {
+		rules := s[fi].rules
+		for ri := range rules {
+			rule := &rules[ri]
+			if rule.layer == ignoreLayerOpenace && ignored == rule.negated && rule.matches(rel, isDir) {
 				ignored = !rule.negated
 			}
 		}
@@ -563,13 +642,23 @@ func (rules ignoreRules) Match(rel string, isDir bool) bool {
 		return false
 	}
 	ignored := false
-	for _, rule := range rules {
-		if rule.layer != ignoreLayerOpenace && rule.matches(rel, isDir) {
+	hasOpenace := false
+	for i := range rules {
+		rule := &rules[i]
+		if rule.layer == ignoreLayerOpenace {
+			hasOpenace = true
+			continue
+		}
+		if ignored == rule.negated && rule.matches(rel, isDir) {
 			ignored = !rule.negated
 		}
 	}
-	for _, rule := range rules {
-		if rule.layer == ignoreLayerOpenace && rule.matches(rel, isDir) {
+	if !hasOpenace {
+		return ignored
+	}
+	for i := range rules {
+		rule := &rules[i]
+		if rule.layer == ignoreLayerOpenace && ignored == rule.negated && rule.matches(rel, isDir) {
 			ignored = !rule.negated
 		}
 	}
@@ -603,7 +692,7 @@ func (rules ignoreRules) hasOpenaceDescendantInclude(rel string) bool {
 // 该约束只在否定分支生效,非否定的目录规则会误伤同名文件。目录被
 // 忽略后其内容仍按包含语义命中(路径模式经祖先命中/前缀包含,裸段
 // 模式经非最终段命中),不受 dirOnly 约束影响。
-func (rule ignoreRule) matches(rel string, isDir bool) bool {
+func (rule *ignoreRule) matches(rel string, isDir bool) bool {
 	rel, ok := rule.relForBase(rel)
 	if !ok || rel == "" {
 		return false
@@ -611,9 +700,8 @@ func (rule ignoreRule) matches(rel string, isDir bool) bool {
 	if rule.dirOnly && rule.negated && !isDir {
 		return false
 	}
-	pattern := rule.pattern
-	if strings.Contains(pattern, "/") || rule.anchored {
-		if matchPath(pattern, rel) {
+	if rule.pathPattern {
+		if rule.matchValue(rel) {
 			if !rule.dirOnly || isDir {
 				return true
 			}
@@ -622,30 +710,66 @@ func (rule ignoreRule) matches(rel string, isDir bool) bool {
 			// 被忽略则内容整体被忽略"的包含语义仍命中。此分支仅非
 			// 否定规则可达(否定 + dirOnly + 文件已在上方提前返回)。
 			for i := len(rel) - 1; i > 0; i-- {
-				if rel[i] == '/' && matchPath(pattern, rel[:i]) {
+				if rel[i] == '/' && rule.matchValue(rel[:i]) {
 					return true
 				}
 			}
 			return false
 		}
-		return !rule.negated && hasPathPrefix(rel, pattern)
+		return !rule.negated && hasPathPrefix(rel, rule.pattern)
+	}
+	// 单段规则必要条件预筛（不替代 pathpkg.Match，仅在必不命中时提前返回）：
+	// 单段模式仅在恰好为 "**" 时 doubleStar 为真（此时 requiredLiteral 为空不预筛）；
+	// 其余命中路径（pathpkg.Match 在首个 '['/'\' 之前按原字节匹配字面字符，或 pattern == s）
+	// 都要求命中段包含 requiredLiteral；非空 rel 的每一段与 pathpkg.Base(rel) 均为 rel 的子串，
+	// 因此 rel 不含 requiredLiteral 时不可能命中。
+	if rule.requiredLiteral != "" && !strings.Contains(rel, rule.requiredLiteral) {
+		return false
 	}
 	if rule.negated {
-		return matchPath(pattern, pathpkg.Base(rel))
+		return rule.matchValue(pathpkg.Base(rel))
 	}
-	segments := strings.Split(rel, "/")
-	for i, segment := range segments {
-		if !matchPath(pattern, segment) {
-			continue
+	// 用 strings.IndexByte 逐段切出与 strings.Split(rel, "/") 完全相同的段序列
+	// （含空段与末尾 / 后的余段），消除每条单段规则的切片分配。
+	for rest := rel; ; {
+		sep := strings.IndexByte(rest, '/')
+		if sep < 0 {
+			// dirOnly 规则命中最终段且该条目为普通文件时不命中，直接返回避免多余求值。
+			if rule.dirOnly && !isDir {
+				return false
+			}
+			return rule.matchValue(rest)
 		}
-		// dirOnly 规则命中最终段且该条目为普通文件时不命中;非最终段
-		// 命中意味着 rel 位于同名目录之内,属包含语义,始终命中。
-		if rule.dirOnly && !isDir && i == len(segments)-1 {
-			continue
+		if rule.matchValue(rest[:sep]) {
+			return true
 		}
+		rest = rest[sep+1:]
+	}
+}
+
+// matchValue 与包级 matchPath(rule.pattern, value) 语义等价，复用解析期预计算结果：
+//   - literal 为真时直接比较字符串（无通配元字符，pathpkg.Match 与 == 等价）；
+//   - 否则交由 matchWildcardValue 按基线三步顺序求值。
+//
+// 将慢路径拆出以保证热路径上的 matchValue 可被编译器内联。
+func (rule *ignoreRule) matchValue(value string) bool {
+	if rule.literal {
+		return rule.pattern == value
+	}
+	return rule.matchWildcardValue(value)
+}
+
+// matchWildcardValue 执行含通配元字符规则的三步回退求值，与基线 matchPath 顺序一致：
+// 先对含 ** 段的模式用预切分 segments 按段匹配，再做整条 pathpkg.Match，最后回退字面相等，
+// 以保留 **/[ 与 **/a[/]b 等边界行为。
+func (rule *ignoreRule) matchWildcardValue(value string) bool {
+	if rule.doubleStar && matchPathSegments(rule.segments, strings.Split(value, "/")) {
 		return true
 	}
-	return false
+	if ok, err := pathpkg.Match(rule.pattern, value); err == nil && ok {
+		return true
+	}
+	return rule.pattern == value
 }
 
 func (rule ignoreRule) canMatchInside(dir string) bool {
@@ -691,18 +815,18 @@ func prefixBeforeDoubleStar(pattern string) string {
 	return strings.Join(prefix, "/")
 }
 
-func (rule ignoreRule) relForBase(rel string) (string, bool) {
+func (rule *ignoreRule) relForBase(rel string) (string, bool) {
 	if rule.base == "" {
 		return rel, true
 	}
 	if rel == rule.base {
 		return "", false
 	}
-	prefix := rule.base + "/"
-	if !strings.HasPrefix(rel, prefix) {
+	// basePrefix 在解析时预拼接为 base + "/"，避免每次判定重复拼接。
+	if !strings.HasPrefix(rel, rule.basePrefix) {
 		return "", false
 	}
-	return strings.TrimPrefix(rel, prefix), true
+	return rel[len(rule.basePrefix):], true
 }
 
 func matchPath(pattern string, value string) bool {
@@ -756,8 +880,10 @@ func matchPathSegments(patterns []string, values []string) bool {
 	return false
 }
 
+// hasPathPrefix 判定 rel 是否等于 prefix 或位于 prefix 目录之下。
+// 与基线 strings.HasPrefix(rel, prefix+"/") 逐字节等价，避免 prefix 超过 32 字节时拼接分配。
 func hasPathPrefix(rel string, prefix string) bool {
-	return rel == prefix || strings.HasPrefix(rel, prefix+"/")
+	return rel == prefix || (len(rel) > len(prefix) && rel[len(prefix)] == '/' && rel[:len(prefix)] == prefix)
 }
 
 // looksBinary 全量探测 NUL(诊断 L4):内容此刻已整读入内存(上限
