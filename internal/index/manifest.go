@@ -9,7 +9,9 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"maps"
 	"os"
+	"slices"
 	"time"
 )
 
@@ -139,6 +141,21 @@ type Manifest struct {
 	// Tombstones 是相对 segment 联合视图被删除/改名的 relpath（排序）；
 	// 查询期在召回后统一过滤（暗坑 K39）。
 	Tombstones []string `json:"tombstones,omitempty"`
+}
+
+// Clone 返回 m 的深拷贝：Files、ChunkerCapabilities、Segments、Tombstones 四个容器
+// 各自复制，元素类型（FileEntry、SegmentRef、Counts、WorkspaceIdentity）的字段都是
+// 数值与字符串，逐元素赋值即是深拷贝；nil 容器保持为 nil，空容器保持为空容器。
+// CreatedAt 与 ActivatedAt 两个 time.Time 字段内部含 *time.Location 指针，按值复制后
+// 与原对象共用，记录表只收满足 manifestCacheable 的 manifest。给 Manifest 新增
+// 引用类型字段时必须同步更新这里，由测试 TestManifestCloneCoversReferenceFields 把关。
+func (m *Manifest) Clone() *Manifest {
+	clone := *m
+	clone.Files = maps.Clone(m.Files)
+	clone.ChunkerCapabilities = maps.Clone(m.ChunkerCapabilities)
+	clone.Segments = slices.Clone(m.Segments)
+	clone.Tombstones = slices.Clone(m.Tombstones)
+	return &clone
 }
 
 // Normalize 把 v1 单段 manifest 归一为 v2 视图（幂等）：合成 Segments

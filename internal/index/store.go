@@ -1,6 +1,7 @@
 package index
 
 import (
+	"bytes"
 	"crypto/rand"
 	"encoding/hex"
 	"encoding/json"
@@ -38,6 +39,140 @@ type Store struct {
 	// verifySegmentChunks。零值可用；引擎按工作区缓存 Store，记录随之保留。
 	verifiedMu sync.Mutex
 	verified   map[string]verifiedSegment
+	// manifests 是本 Store 使用的 manifest 解码记录表；为 nil 时共用全进程表
+	// processManifests，测试可替换为独立的小预算表。其锁与 verifiedMu 不嵌套持有。
+	manifests *manifestCache
+}
+
+// manifestCacheBudget 是本进程保留的 manifest 文件内容的合计字节上限（各记录原始字节之和）。
+// 预算只对原始字节记账，解码结果不计入；按一份约 2 万个文件、5.65 MB 的样本（解码结果约为
+// 原始字节的 0.8 倍）估算，总占用约 115 MiB，该估算不是硬上限。单份 manifest 超过预算时不保留，
+// 行为与无记录表时相同。
+const manifestCacheBudget = 64 << 20
+
+// manifestRawSlack 是 remember 允许原始字节切片保留的额外容量上限。
+// os.ReadFile 对小文件至少分配 512 字节、对其余文件多分配 1 字节，正常读取的切片
+// 额外容量都在此范围内，不会触发多余复制。
+const manifestRawSlack = 512
+
+// manifestCache 记录已解码的 manifest，键是 manifest 文件的路径。
+// 全进程共用一张表而非每个 Store 独立持有：Store 的数量与单份 manifest 的大小都没有上限，
+// 且 OpenExistingStore 创建的临时 Store 用完即弃、没有释放点把额度减回去，单表按合计原始字节数
+// 记账才能对本进程保留的记录规模设定上限。
+type manifestCache struct {
+	mu      sync.Mutex
+	entries map[string]*cachedManifest
+	bytes   int64  // 各记录 len(raw) 之和，持锁观察始终不超过 budget
+	clock   uint64 // 每次写入或命中加一
+	budget  int64
+}
+
+// cachedManifest 是一份 manifest 文件的内容与它的解码结果。写入表之后 raw 与 manifest 不再修改，
+// lastUsed 仅在持锁时更新。
+type cachedManifest struct {
+	raw      []byte
+	manifest *Manifest
+	lastUsed uint64
+}
+
+// processManifests 是本进程所有 Store 共用的记录表。
+var processManifests = &manifestCache{budget: manifestCacheBudget}
+
+// manifestTable 返回本 Store 使用的 manifest 记录表。
+func (s *Store) manifestTable() *manifestCache {
+	if s.manifests != nil {
+		return s.manifests
+	}
+	return processManifests
+}
+
+// lookup 比较当前读到的文件内容与记录中的原始字节；字节完全一致时返回对应的解码结果，
+// 否则返回 nil。bytes.Equal 在锁外执行，避免大文件比对阻塞其他路径的读写；仅在字节相同
+// 且表项未被替换时更新 lastUsed。调用方负责复制返回值，不得直接暴露表内指针。
+func (c *manifestCache) lookup(path string, data []byte) *Manifest {
+	c.mu.Lock()
+	entry := c.entries[path]
+	c.mu.Unlock()
+	if entry == nil || !bytes.Equal(entry.raw, data) {
+		return nil
+	}
+	c.mu.Lock()
+	if c.entries[path] == entry {
+		c.clock++
+		entry.lastUsed = c.clock
+	}
+	c.mu.Unlock()
+	return entry.manifest
+}
+
+// remember 将一份解码结果写入记录表并按总字节预算淘汰最久未使用的其他记录。
+// 单份超过预算时不保留，同时移除同键旧记录，避免同路径保留陈旧条目。
+func (c *manifestCache) remember(path string, raw []byte, manifest *Manifest) {
+	if int64(len(raw)) > c.budget {
+		c.forget(path)
+		return
+	}
+	// os.ReadFile 按读取前的文件大小分配缓冲区；文件随后被截短时容量会大于内容长度。
+	// 保留前复制成贴合长度的切片，记账的字节数才与实际保留的内存相符。
+	if cap(raw)-len(raw) > manifestRawSlack {
+		raw = bytes.Clone(raw)
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.entries == nil {
+		c.entries = make(map[string]*cachedManifest)
+	}
+	if old, ok := c.entries[path]; ok {
+		c.bytes -= int64(len(old.raw))
+	}
+	c.clock++
+	c.entries[path] = &cachedManifest{
+		raw:      raw,
+		manifest: manifest,
+		lastUsed: c.clock,
+	}
+	c.bytes += int64(len(raw))
+	for c.bytes > c.budget {
+		var victimKey string
+		var victim *cachedManifest
+		for k, entry := range c.entries {
+			if k == path {
+				continue
+			}
+			if victim == nil || entry.lastUsed < victim.lastUsed {
+				victimKey = k
+				victim = entry
+			}
+		}
+		if victim == nil {
+			break
+		}
+		c.bytes -= int64(len(victim.raw))
+		delete(c.entries, victimKey)
+	}
+}
+
+// forget 删除指定路径的记录并扣减合计字节数；读文件失败、解码或校验失败、
+// 时间字段非 UTC、单份超预算或删除 revision 时调用。
+func (c *manifestCache) forget(path string) {
+	c.mu.Lock()
+	if old, ok := c.entries[path]; ok {
+		c.bytes -= int64(len(old.raw))
+		delete(c.entries, path)
+	}
+	c.mu.Unlock()
+}
+
+// manifestCacheable 报告 m 是否可写入记录表。
+// time.Local 不是 time.UTC 且不为 nil 时，解码出内部 Location 指针为空的只可能是以 Z 结尾或
+// 缺省的时间，结果与进程状态无关。time.Local 是 time.UTC 或 nil 时分不出 Z 与 +00:00（后者也
+// 解码出空指针），若之后 time.Local 改为其他零偏移时区会导致重新解码结果与记录不同，因此这一次
+// 解码的结果不写入记录表；此前在 time.Local 非这两个值时写入的记录来自以 Z 结尾或缺省的时间，
+// 与 time.Local 无关，之后仍然可以命中。带偏移的时间解码时，偏移与本地时区相同会指向 time.Local，
+// 偏移与本地时区不同时使用固定偏移的时区对象（整点偏移的对象由标准库共用），这类 manifest 也不进入
+// 记录表。构建写入的 manifest 两个时间均为 time.Now().UTC()。
+func manifestCacheable(m *Manifest) bool {
+	return time.Local != nil && time.Local != time.UTC && m.CreatedAt.Location() == time.UTC && m.ActivatedAt.Location() == time.UTC
 }
 
 // verifiedSegment 是一个分段的 chunks.jsonl 通过校验时的期望校验和与文件身份。
@@ -176,15 +311,41 @@ func (s *Store) ActiveRevision() (string, bool, error) {
 
 // LoadManifest 读取、校验并归一化指定 revision 的 manifest
 // （v1 归一为单段 v2 视图，D1）。
+// 每次调用仍完整读出文件并与记录中的原始字节逐字节比对：原地等长改写可以保留文件大小、
+// 修改时间与 inode，仅靠元数据无法发现内容变化。命中时返回记录的深拷贝，防止调用方修改
+// 容器影响后续调用；写入记录表时同样存入独立副本，保证表内数据不可变。
+// 并发读同一未命中 revision 时各 goroutine 独立解码，后写入覆盖先写入，晚到的失败会
+// 删除同键记录，仅影响后续命中率、不影响各次调用的返回值。
 func (s *Store) LoadManifest(revision string) (*Manifest, error) {
+	return s.loadManifest(revision, json.Unmarshal)
+}
+
+func (s *Store) loadManifest(revision string, unmarshal func([]byte, any) error) (*Manifest, error) {
+	path := filepath.Join(s.root, manifestsDir, revision+".json")
+	cache := s.manifestTable()
+	data, err := os.ReadFile(path)
+	if err != nil {
+		cache.forget(path)
+		return nil, err
+	}
+	if cached := cache.lookup(path, data); cached != nil {
+		return cached.Clone(), nil
+	}
 	var manifest Manifest
-	if err := decodeJSONFile(filepath.Join(s.root, manifestsDir, revision+".json"), &manifest); err != nil {
+	if err := unmarshal(data, &manifest); err != nil {
+		cache.forget(path)
 		return nil, err
 	}
 	if err := manifest.Validate(); err != nil {
+		cache.forget(path)
 		return nil, err
 	}
 	manifest.Normalize()
+	if int64(len(data)) <= cache.budget && manifestCacheable(&manifest) {
+		cache.remember(path, data, manifest.Clone())
+	} else {
+		cache.forget(path)
+	}
 	return &manifest, nil
 }
 
@@ -301,6 +462,11 @@ func (s *Store) RemoveRevision(revision string) error {
 	if err := os.Remove(manifestPath); err != nil && !os.IsNotExist(err) {
 		return err
 	}
+	// 正在进行的一次读取若在删除前已读到文件内容，可能在此之后把记录写回表里；
+	// 只要这个文件仍然不存在，这条记录就不会被返回（之后读取此 revision 因文件不存在
+	// 而失败并再次删除）；若以后同名文件以完全相同的字节重新出现则会命中，返回的内容与
+	// 重新解码相同。该记录占用的内存受记录表合计字节预算限制。
+	s.manifestTable().forget(manifestPath)
 	referenced, err := s.referencedSegments()
 	if err != nil {
 		return err
